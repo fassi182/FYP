@@ -3,20 +3,337 @@ import os
 from dotenv import load_dotenv
 from motor.motor_asyncio import AsyncIOMotorClient
 
+
 load_dotenv()
+
+
+# ============================================================
+# DATABASE CONFIGURATION
+# ============================================================
 
 MONGODB_URI = os.getenv("MONGODB_URI")
 DATABASE_NAME = os.getenv("DATABASE_NAME")
+
+
+if not MONGODB_URI:
+    raise RuntimeError(
+        "MONGODB_URI is not configured in the environment"
+    )
+
+if not DATABASE_NAME:
+    raise RuntimeError(
+        "DATABASE_NAME is not configured in the environment"
+    )
+
+
+# ============================================================
+# MONGODB CLIENT
+# ============================================================
 
 client = AsyncIOMotorClient(MONGODB_URI)
 
 db = client[DATABASE_NAME]
 
 
+# ============================================================
+# DATABASE CONNECTION CHECK
+# ============================================================
+
 async def check_database_connection():
     await client.admin.command("ping")
     print("MongoDB connection successful")
 
 
+# ============================================================
+# GET DATABASE
+# ============================================================
+
 def get_database():
     return db
+
+
+# ============================================================
+# DATABASE INDEXES
+# ============================================================
+
+async def create_database_indexes():
+
+    # ========================================================
+    # ORGANIZATION MEMBERS
+    # ========================================================
+
+    # Same institutional email cannot appear twice
+    # inside the same organization.
+    await db.organization_members.create_index(
+        [
+            ("organization_id", 1),
+            ("email", 1),
+        ],
+        unique=True,
+        name="unique_organization_member_email",
+    )
+
+    await db.organization_members.create_index(
+        "organization_id",
+        name="organization_members_by_organization",
+    )
+
+    await db.organization_members.create_index(
+        "email",
+        name="organization_members_by_email",
+    )
+
+
+    # ========================================================
+    # ROLE PERMISSIONS
+    # ========================================================
+
+    # One permission configuration per normalized role
+    # inside each organization.
+    await db.role_permissions.create_index(
+        [
+            ("organization_id", 1),
+            ("normalized_role", 1),
+        ],
+        unique=True,
+        name="unique_organization_role_permission",
+    )
+
+
+    # ========================================================
+    # USERS
+    # ========================================================
+
+    # User email should uniquely identify an account.
+    await db.users.create_index(
+        "email",
+        unique=True,
+        name="unique_user_email",
+    )
+
+    await db.users.create_index(
+        "organization_id",
+        name="users_by_organization",
+    )
+
+    await db.users.create_index(
+        "department_id",
+        name="users_by_department",
+    )
+
+
+    # ========================================================
+    # OTP VERIFICATIONS
+    # ========================================================
+
+    # Used frequently during OTP verification / registration.
+    await db.otp_verifications.create_index(
+        "email",
+        name="otp_by_email",
+    )
+
+
+    # ========================================================
+    # CASE ARCHIVE
+    # ========================================================
+
+    await db.case_archive.create_index(
+        [
+            ("created_at", -1),
+        ],
+        name="cases_by_created_at",
+    )
+
+    await db.case_archive.create_index(
+        [
+            ("author_id", 1),
+            ("created_at", -1),
+        ],
+        name="cases_by_author",
+    )
+
+    # Important for Learning Chatbot retrieval.
+    await db.case_archive.create_index(
+        [
+            ("status", 1),
+            ("created_at", -1),
+        ],
+        name="cases_by_status",
+    )
+
+
+    # ========================================================
+    # CASE LIKES
+    # ========================================================
+
+    # A user can like a particular case only once.
+    await db.case_votes.create_index(
+        [
+            ("case_id", 1),
+            ("user_id", 1),
+        ],
+        unique=True,
+        name="unique_case_like",
+    )
+
+    await db.case_votes.create_index(
+        "case_id",
+        name="case_likes_by_case",
+    )
+
+    await db.case_votes.create_index(
+        "user_id",
+        name="case_likes_by_user",
+    )
+
+
+    # ========================================================
+    # SAVED CASES
+    # ========================================================
+
+    # A user can save a particular case only once.
+    await db.saved_cases.create_index(
+        [
+            ("case_id", 1),
+            ("user_id", 1),
+        ],
+        unique=True,
+        name="unique_saved_case",
+    )
+
+    await db.saved_cases.create_index(
+        [
+            ("user_id", 1),
+            ("saved_at", -1),
+        ],
+        name="saved_cases_by_user",
+    )
+
+
+    # ========================================================
+    # CHALLENGES
+    # ========================================================
+
+    await db.challenges.create_index(
+        [
+            ("created_at", -1),
+        ],
+        name="challenges_by_created_at",
+    )
+
+    await db.challenges.create_index(
+        [
+            ("author_id", 1),
+            ("created_at", -1),
+        ],
+        name="challenges_by_author",
+    )
+
+
+    # ========================================================
+    # SAVED CHALLENGES
+    # ========================================================
+
+    # A user can save a challenge only once.
+    await db.saved_challenges.create_index(
+        [
+            ("challenge_id", 1),
+            ("user_id", 1),
+        ],
+        unique=True,
+        name="unique_saved_challenge",
+    )
+
+    await db.saved_challenges.create_index(
+        [
+            ("user_id", 1),
+            ("saved_at", -1),
+        ],
+        name="saved_challenges_by_user",
+    )
+
+
+    # ========================================================
+    # CHALLENGE COMMENTS
+    # ========================================================
+
+    await db.challenge_comments.create_index(
+        [
+            ("challenge_id", 1),
+            ("created_at", 1),
+        ],
+        name="challenge_comments_by_challenge",
+    )
+
+    await db.challenge_comments.create_index(
+        "parent_comment_id",
+        name="challenge_comment_replies",
+    )
+
+
+    # ========================================================
+    # CBC REPORTS
+    # ========================================================
+
+    await db.cbc_reports.create_index(
+        [
+            ("user_id", 1),
+            ("created_at", -1),
+        ],
+        name="cbc_reports_by_user",
+    )
+
+
+    # ========================================================
+    # MORPHOLOGY SESSIONS
+    # ========================================================
+
+    await db.morphology_sessions.create_index(
+        [
+            ("user_id", 1),
+            ("updated_at", -1),
+        ],
+        name="morphology_sessions_by_user",
+    )
+
+
+    # ========================================================
+    # MORPHOLOGY MESSAGES
+    # ========================================================
+
+    await db.morphology_messages.create_index(
+        [
+            ("session_id", 1),
+            ("created_at", 1),
+        ],
+        name="morphology_messages_by_session",
+    )
+
+
+    # ========================================================
+    # LEARNING SESSIONS
+    # ========================================================
+
+    await db.learning_sessions.create_index(
+        [
+            ("user_id", 1),
+            ("updated_at", -1),
+        ],
+        name="learning_sessions_by_user",
+    )
+
+
+    # ========================================================
+    # LEARNING MESSAGES
+    # ========================================================
+
+    await db.learning_messages.create_index(
+        [
+            ("session_id", 1),
+            ("created_at", 1),
+        ],
+        name="learning_messages_by_session",
+    )
+
+
+    print("Database indexes ready")

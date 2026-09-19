@@ -1,19 +1,108 @@
 from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel
 from bson import ObjectId
 
 from app.core.security import get_current_user_id
 from app.database.mongodb import get_database
+from app.services.permission_service import (
+    sync_user_institutional_identity,
+)
 
 
 router = APIRouter(
     prefix="/users",
     tags=["Users"]
 )
-from pydantic import BaseModel
+
+
+# ============================================================
+# REQUEST MODELS
+# ============================================================
+
 class ProfileUpdateRequest(BaseModel):
     name: str | None = None
     education: str | None = None
     experience: str | None = None
+
+
+# ============================================================
+# HELPERS
+# ============================================================
+
+async def get_user_identity_names(db, user):
+    """
+    Resolve organization and department names for a user.
+    """
+
+    organization_name = None
+    department_name = None
+
+    organization_id = user.get("organization_id")
+    department_id = user.get("department_id")
+
+    if organization_id:
+        organization = await db.organizations.find_one({
+            "_id": organization_id
+        })
+
+        if organization:
+            organization_name = organization.get("name")
+
+    if department_id:
+        department = await db.departments.find_one({
+            "_id": department_id
+        })
+
+        if department:
+            department_name = department.get("name")
+
+    return organization_name, department_name
+
+
+async def get_and_sync_user(db, user_id: str):
+    """
+    Load a user and synchronize their current institutional
+    identity from organization_members.
+
+    organization_members is the source of truth for:
+    - department_id
+    - professional_role
+    - institutional membership status / role_verified
+    """
+
+    if not ObjectId.is_valid(user_id):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid user ID"
+        )
+
+    user = await db.users.find_one({
+        "_id": ObjectId(user_id)
+    })
+
+    if not user:
+        raise HTTPException(
+            status_code=404,
+            detail="User not found"
+        )
+
+    user = await sync_user_institutional_identity(
+        user
+    )
+
+    if not user:
+        raise HTTPException(
+            status_code=404,
+            detail="User not found"
+        )
+
+    return user
+
+
+# ============================================================
+# UPDATE MY PROFILE
+# ============================================================
+
 @router.put("/me")
 async def update_my_profile(
     data: ProfileUpdateRequest,
@@ -21,16 +110,34 @@ async def update_my_profile(
 ):
     db = get_database()
 
+    if not ObjectId.is_valid(user_id):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid user ID"
+        )
+
     update_data = {}
 
+    # --------------------------------------------------------
+    # Only user-editable profile fields are allowed here.
+    #
+    # The user CANNOT directly change:
+    # - organization_id
+    # - department_id
+    # - professional_role
+    # - role_verified
+    #
+    # Those fields are controlled by institutional data.
+    # --------------------------------------------------------
+
     if data.name is not None:
-        update_data["name"] = data.name
+        update_data["name"] = data.name.strip()
 
     if data.education is not None:
-        update_data["education"] = data.education
+        update_data["education"] = data.education.strip()
 
     if data.experience is not None:
-        update_data["experience"] = data.experience
+        update_data["experience"] = data.experience.strip()
 
     if not update_data:
         raise HTTPException(
@@ -38,9 +145,11 @@ async def update_my_profile(
             detail="No profile data provided"
         )
 
+    user_object_id = ObjectId(user_id)
+
     result = await db.users.update_one(
         {
-            "_id": ObjectId(user_id)
+            "_id": user_object_id
         },
         {
             "$set": update_data
@@ -53,51 +162,118 @@ async def update_my_profile(
             detail="User not found"
         )
 
-    user = await db.users.find_one({
-        "_id": ObjectId(user_id)
-    })
+    # --------------------------------------------------------
+    # Re-read and synchronize institutional identity
+    # --------------------------------------------------------
+
+    user = await get_and_sync_user(
+        db,
+        user_id
+    )
+
+    organization_name, department_name = (
+        await get_user_identity_names(
+            db,
+            user
+        )
+    )
 
     return {
         "message": "Profile updated successfully",
         "user": {
             "user_id": str(user["_id"]),
-            "email": user["email"],
-            "organization_id": str(user["organization_id"]),
-            "department_id": str(user["department_id"]),
+            "email": user.get("email"),
+
             "name": user.get("name"),
             "education": user.get("education"),
-            "experience": user.get("experience")
+            "experience": user.get("experience"),
+
+            "organization_id": (
+                str(user["organization_id"])
+                if user.get("organization_id")
+                else None
+            ),
+            "organization_name": organization_name,
+
+            "department_id": (
+                str(user["department_id"])
+                if user.get("department_id")
+                else None
+            ),
+            "department_name": department_name,
+
+            "professional_role": user.get(
+                "professional_role"
+            ),
+
+            "role_verified": user.get(
+                "role_verified",
+                False
+            )
         }
     }
+
+
+# ============================================================
+# GET MY PROFILE
+# ============================================================
 
 @router.get("/me")
 async def get_my_profile(
     user_id: str = Depends(get_current_user_id)
 ):
-
     db = get_database()
 
-    user = await db.users.find_one({
-        "_id": ObjectId(user_id)
-    })
+    # --------------------------------------------------------
+    # Load user and synchronize CURRENT institutional identity.
+    #
+    # This means the user does NOT need to log out/login again
+    # after their institutional role or department changes.
+    # --------------------------------------------------------
 
-    if not user:
-        raise HTTPException(
-        status_code=404,
-        detail="User not found"
+    user = await get_and_sync_user(
+        db,
+        user_id
+    )
+
+    organization_name, department_name = (
+        await get_user_identity_names(
+            db,
+            user
         )
+    )
 
     return {
         "user_id": str(user["_id"]),
-        "email": user["email"],
-        "organization_id": str(user["organization_id"]),
-        "department_id": str(user["department_id"])
-    }
-from fastapi import Depends, HTTPException
-from bson import ObjectId
+        "email": user.get("email"),
 
-from app.database.mongodb import get_database
-from app.core.security import get_current_user_id
+        "name": user.get("name"),
+        "education": user.get("education"),
+        "experience": user.get("experience"),
+
+        "organization_id": (
+            str(user["organization_id"])
+            if user.get("organization_id")
+            else None
+        ),
+        "organization_name": organization_name,
+
+        "department_id": (
+            str(user["department_id"])
+            if user.get("department_id")
+            else None
+        ),
+        "department_name": department_name,
+
+        "professional_role": user.get(
+            "professional_role"
+        ),
+
+        "role_verified": user.get(
+            "role_verified",
+            False
+        )
+    }
 
 
 # ============================================================
@@ -111,65 +287,25 @@ async def get_profile_summary(
     db = get_database()
 
     # --------------------------------------------------------
-    # VALIDATE USER ID
+    # Load and synchronize institutional identity first.
     # --------------------------------------------------------
 
-    if not ObjectId.is_valid(user_id):
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid user ID"
+    user = await get_and_sync_user(
+        db,
+        user_id
+    )
+
+    user_object_id = user["_id"]
+
+    organization_name, department_name = (
+        await get_user_identity_names(
+            db,
+            user
         )
-
-    user_object_id = ObjectId(user_id)
-
-    # --------------------------------------------------------
-    # GET USER
-    # --------------------------------------------------------
-
-    user = await db.users.find_one({
-        "_id": user_object_id
-    })
-
-    if not user:
-        raise HTTPException(
-            status_code=404,
-            detail="User not found"
-        )
+    )
 
     # --------------------------------------------------------
-    # GET ORGANIZATION
-    # --------------------------------------------------------
-
-    organization_name = None
-
-    organization_id = user.get("organization_id")
-
-    if organization_id:
-        organization = await db.organizations.find_one({
-            "_id": organization_id
-        })
-
-        if organization:
-            organization_name = organization.get("name")
-
-    # --------------------------------------------------------
-    # GET DEPARTMENT
-    # --------------------------------------------------------
-
-    department_name = None
-
-    department_id = user.get("department_id")
-
-    if department_id:
-        department = await db.departments.find_one({
-            "_id": department_id
-        })
-
-        if department:
-            department_name = department.get("name")
-
-    # --------------------------------------------------------
-    # COUNT USER ACTIVITY
+    # ACTIVITY COUNTS
     # --------------------------------------------------------
 
     cases_posted = await db.case_archive.count_documents({
@@ -188,10 +324,6 @@ async def get_profile_summary(
         "user_id": user_object_id
     })
 
-    # --------------------------------------------------------
-    # OPTIONAL CONTRIBUTION COUNTS
-    # --------------------------------------------------------
-
     challenge_comments = await db.challenge_comments.count_documents({
         "user_id": user_object_id
     })
@@ -199,10 +331,6 @@ async def get_profile_summary(
     case_likes_given = await db.case_votes.count_documents({
         "user_id": user_object_id
     })
-
-    # --------------------------------------------------------
-    # RESPONSE
-    # --------------------------------------------------------
 
     return {
         "user": {
@@ -215,20 +343,27 @@ async def get_profile_summary(
             "experience": user.get("experience"),
 
             "organization_id": (
-                str(organization_id)
-                if organization_id
+                str(user["organization_id"])
+                if user.get("organization_id")
                 else None
             ),
-
             "organization_name": organization_name,
 
             "department_id": (
-                str(department_id)
-                if department_id
+                str(user["department_id"])
+                if user.get("department_id")
                 else None
             ),
+            "department_name": department_name,
 
-            "department_name": department_name
+            "professional_role": user.get(
+                "professional_role"
+            ),
+
+            "role_verified": user.get(
+                "role_verified",
+                False
+            )
         },
 
         "stats": {
@@ -243,16 +378,19 @@ async def get_profile_summary(
         }
     }
 
+
+# ============================================================
+# PUBLIC USER PROFILE
+# ============================================================
+
 @router.get("/{user_id}/profile")
 async def get_public_profile(
     user_id: str,
-    current_user_id: str = Depends(get_current_user_id)
+    current_user_id: str = Depends(
+        get_current_user_id
+    )
 ):
     db = get_database()
-
-    # --------------------------------------------------------
-    # VALIDATE USER ID
-    # --------------------------------------------------------
 
     if not ObjectId.is_valid(user_id):
         raise HTTPException(
@@ -261,10 +399,6 @@ async def get_public_profile(
         )
 
     user_object_id = ObjectId(user_id)
-
-    # --------------------------------------------------------
-    # GET USER
-    # --------------------------------------------------------
 
     user = await db.users.find_one({
         "_id": user_object_id
@@ -276,37 +410,12 @@ async def get_public_profile(
             detail="User not found"
         )
 
-    # --------------------------------------------------------
-    # GET ORGANIZATION
-    # --------------------------------------------------------
-
-    organization_name = None
-
-    organization_id = user.get("organization_id")
-
-    if organization_id:
-        organization = await db.organizations.find_one({
-            "_id": organization_id
-        })
-
-        if organization:
-            organization_name = organization.get("name")
-
-    # --------------------------------------------------------
-    # GET DEPARTMENT
-    # --------------------------------------------------------
-
-    department_name = None
-
-    department_id = user.get("department_id")
-
-    if department_id:
-        department = await db.departments.find_one({
-            "_id": department_id
-        })
-
-        if department:
-            department_name = department.get("name")
+    organization_name, department_name = (
+        await get_user_identity_names(
+            db,
+            user
+        )
+    )
 
     # --------------------------------------------------------
     # PUBLIC CONTRIBUTION STATS
@@ -324,19 +433,25 @@ async def get_public_profile(
         "user_id": user_object_id
     })
 
-    # --------------------------------------------------------
-    # RESPONSE
-    # --------------------------------------------------------
-
     return {
         "user": {
             "user_id": str(user["_id"]),
+
             "name": user.get("name"),
             "education": user.get("education"),
             "experience": user.get("experience"),
 
             "organization_name": organization_name,
-            "department_name": department_name
+            "department_name": department_name,
+
+            "professional_role": user.get(
+                "professional_role"
+            ),
+
+            "role_verified": user.get(
+                "role_verified",
+                False
+            )
         },
 
         "stats": {

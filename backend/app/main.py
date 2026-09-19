@@ -1,39 +1,83 @@
 from fastapi import FastAPI
-from app.routes.cases import router as cases_router
-from app.database.mongodb import check_database_connection
+from fastapi.middleware.cors import CORSMiddleware
+
+from app.database.mongodb import (
+    check_database_connection,
+    create_database_indexes,
+)
+
 from app.routes.organizations import router as organizations_router
 from app.routes.auth import router as auth_router
 from app.routes.users import router as users_router
-from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
+from app.routes.cases import router as cases_router
 from app.routes.challenges import router as challenges_router
 from app.routes.cbc import router as cbc_router
 from app.routes.morphology import router as morphology_router
 from app.routes.learning import router as learning_router
+
+
+# ============================================================
+# FASTAPI APPLICATION
+# ============================================================
+
 app = FastAPI(
     title="HemaHub API",
-    version="1.0.0"
+    version="1.0.0",
 )
+
+
+# ============================================================
+# CORS
+# ============================================================
+#
+# Development configuration.
+#
+# This allows the Expo / React Native frontend and local
+# development clients to communicate with the backend.
+#
+# Before a real production deployment, this should be
+# restricted to the actual production frontend origin(s).
+# ============================================================
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origin_regex=r"https?://(localhost|127\.0\.0\.1)(:\d+)?$",
-    allow_credentials=True,
+    allow_origins=["*"],
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
+
+# ============================================================
+# STARTUP
+# ============================================================
+
 @app.on_event("startup")
 async def startup_event():
-    await check_database_connection()
+    """
+    Verify MongoDB connectivity and ensure required
+    database indexes exist when HemaHub starts.
+    """
 
+    await check_database_connection()
+    await create_database_indexes()
+
+
+# ============================================================
+# ROOT
+# ============================================================
 
 @app.get("/")
 async def root():
     return {
-        "message": "HemaHub API is running"
+        "message": "HemaHub API is running",
+        "version": "1.0.0",
     }
 
+
+# ============================================================
+# ROUTERS
+# ============================================================
 
 app.include_router(organizations_router)
 app.include_router(auth_router)

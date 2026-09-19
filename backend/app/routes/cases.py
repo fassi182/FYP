@@ -6,6 +6,9 @@ from datetime import datetime, timezone
 from app.database.mongodb import get_database
 from app.core.security import get_current_user_id
 
+from app.services.permission_service import user_has_permission
+from app.core.permissions import PERMISSION_CASE_ARCHIVE_PUBLISH
+
 
 router = APIRouter(
     prefix="/cases",
@@ -18,7 +21,6 @@ router = APIRouter(
 # ============================================================
 
 # For now, a case becomes validated when it reaches 3 likes.
-# This can be changed later if needed.
 VALIDATION_THRESHOLD = 3
 
 
@@ -144,7 +146,6 @@ async def case_to_response(
 
         "images": case.get("images", []),
 
-        # Pending means visible, but not yet validated.
         "status": case.get(
             "status",
             "pending"
@@ -262,6 +263,7 @@ async def get_cases(
 
 # ============================================================
 # 2. GET MY CASES
+# ============================================================
 # IMPORTANT:
 # Keep static routes before /{case_id}
 # ============================================================
@@ -402,6 +404,16 @@ async def get_case(
 # ============================================================
 # 5. CREATE CASE / SOLVED CASE POST
 # ============================================================
+#
+# organization_members is the source of truth for the user's
+# current institutional role.
+#
+# Only users whose CURRENT institutional role has the
+# case_archive_publish permission can create a case.
+#
+# user_has_permission() also synchronizes the users document
+# with the current organization_members data.
+# ============================================================
 
 @router.post("")
 async def create_case(
@@ -410,16 +422,71 @@ async def create_case(
 ):
     db = get_database()
 
+    # --------------------------------------------------------
+    # 1. Validate authenticated user ID
+    # --------------------------------------------------------
+
     if not ObjectId.is_valid(user_id):
         raise HTTPException(
             status_code=400,
             detail="Invalid user ID"
         )
 
+    user_object_id = ObjectId(user_id)
+
+    # --------------------------------------------------------
+    # 2. Load current user
+    # --------------------------------------------------------
+
+    user = await db.users.find_one({
+        "_id": user_object_id
+    })
+
+    if not user:
+        raise HTTPException(
+            status_code=404,
+            detail="User not found"
+        )
+
+    # --------------------------------------------------------
+    # 3. Check CURRENT institutional permission
+    # --------------------------------------------------------
+    #
+    # user_has_permission():
+    #
+    # organization_members
+    #        ↓
+    # current role / department / status
+    #        ↓
+    # synchronize users
+    #        ↓
+    # role_permissions
+    #        ↓
+    # allow / deny
+    # --------------------------------------------------------
+
+    can_publish_case = await user_has_permission(
+        user=user,
+        permission=PERMISSION_CASE_ARCHIVE_PUBLISH,
+    )
+
+    if not can_publish_case:
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Your current institutional role does not "
+                "have permission to publish cases"
+            )
+        )
+
+    # --------------------------------------------------------
+    # 4. Create case
+    # --------------------------------------------------------
+
     now = datetime.now(timezone.utc)
 
     case = {
-        "author_id": ObjectId(user_id),
+        "author_id": user_object_id,
 
         "title": data.title,
         "description": data.description,
