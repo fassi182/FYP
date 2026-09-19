@@ -14,6 +14,15 @@ router = APIRouter(
 
 
 # ============================================================
+# VALIDATION SETTINGS
+# ============================================================
+
+# For now, a case becomes validated when it reaches 3 likes.
+# This can be changed later if needed.
+VALIDATION_THRESHOLD = 3
+
+
+# ============================================================
 # REQUEST MODELS
 # ============================================================
 
@@ -33,38 +42,196 @@ class CaseUpdateRequest(BaseModel):
     images: list[str] | None = None
 
 
-class VoteRequest(BaseModel):
-    vote: str
+# ============================================================
+# AUTHOR HELPER
+# ============================================================
+
+async def get_author_info(author_id: ObjectId):
+    db = get_database()
+
+    author = await db.users.find_one({
+        "_id": author_id
+    })
+
+    if not author:
+        return {
+            "author_name": None,
+            "author_department": None
+        }
+
+    author_name = author.get("name")
+    author_department = None
+
+    department_id = author.get("department_id")
+
+    if department_id:
+        department = await db.departments.find_one({
+            "_id": department_id
+        })
+
+        if department:
+            author_department = department.get("name")
+
+    return {
+        "author_name": author_name,
+        "author_department": author_department
+    }
 
 
 # ============================================================
-# HELPER FUNCTION
+# CASE RESPONSE HELPER
 # ============================================================
 
-def case_to_response(case):
+async def case_to_response(
+    case,
+    current_user_id: str
+):
+    db = get_database()
+
+    # --------------------------------------------------------
+    # AUTHOR INFO
+    # --------------------------------------------------------
+
+    author_info = await get_author_info(
+        case["author_id"]
+    )
+
+    # --------------------------------------------------------
+    # CURRENT USER LIKE STATUS
+    # --------------------------------------------------------
+
+    liked_by_me = False
+
+    if ObjectId.is_valid(current_user_id):
+        existing_like = await db.case_votes.find_one({
+            "case_id": case["_id"],
+            "user_id": ObjectId(current_user_id)
+        })
+
+        liked_by_me = existing_like is not None
+
+    # --------------------------------------------------------
+    # CURRENT USER SAVE STATUS
+    # --------------------------------------------------------
+
+    saved_by_me = False
+
+    if ObjectId.is_valid(current_user_id):
+        existing_save = await db.saved_cases.find_one({
+            "case_id": case["_id"],
+            "user_id": ObjectId(current_user_id)
+        })
+
+        saved_by_me = existing_save is not None
+
+    # --------------------------------------------------------
+    # FINAL RESPONSE
+    # --------------------------------------------------------
+
     return {
         "id": str(case["_id"]),
+
         "author_id": str(case["author_id"]),
-        "title": case["title"],
-        "description": case["description"],
-        "diagnosis": case["diagnosis"],
-        "explanation": case["explanation"],
+        "author_name": author_info["author_name"],
+        "author_department": author_info[
+            "author_department"
+        ],
+
+        "title": case.get("title"),
+        "description": case.get("description"),
+        "diagnosis": case.get("diagnosis"),
+        "explanation": case.get("explanation"),
+
         "images": case.get("images", []),
-        "status": case.get("status", "pending"),
-        "upvotes": case.get("upvotes", 0),
-        "downvotes": case.get("downvotes", 0),
-        "score": case.get("score", 0),
+
+        # Pending means visible, but not yet validated.
+        "status": case.get(
+            "status",
+            "pending"
+        ),
+
+        "likes_count": case.get(
+            "likes_count",
+            0
+        ),
+
+        "share_count": case.get(
+            "share_count",
+            0
+        ),
+
+        "liked_by_me": liked_by_me,
+        "saved_by_me": saved_by_me,
+
         "is_promoted_to_learning": case.get(
             "is_promoted_to_learning",
             False
         ),
+
         "created_at": case.get("created_at"),
         "updated_at": case.get("updated_at")
     }
 
 
 # ============================================================
-# 1. GET ALL VALIDATED CASES
+# VALIDATION HELPER
+# ============================================================
+
+async def update_case_validation_status(
+    case_id: ObjectId
+):
+    """
+    Update case status according to likes_count.
+
+    likes_count >= VALIDATION_THRESHOLD
+        -> validated
+
+    likes_count < VALIDATION_THRESHOLD
+        -> pending
+    """
+
+    db = get_database()
+
+    case = await db.case_archive.find_one({
+        "_id": case_id
+    })
+
+    if not case:
+        return None
+
+    likes_count = case.get(
+        "likes_count",
+        0
+    )
+
+    new_status = (
+        "validated"
+        if likes_count >= VALIDATION_THRESHOLD
+        else "pending"
+    )
+
+    await db.case_archive.update_one(
+        {
+            "_id": case_id
+        },
+        {
+            "$set": {
+                "status": new_status,
+                "updated_at": datetime.now(
+                    timezone.utc
+                )
+            }
+        }
+    )
+
+    return new_status
+
+
+# ============================================================
+# 1. GET GLOBAL CASE FEED
+# ============================================================
+# Every authenticated user sees every case.
+# Pending and validated cases are both visible.
 # ============================================================
 
 @router.get("")
@@ -73,25 +240,132 @@ async def get_cases(
 ):
     db = get_database()
 
-    cases = await db.case_archive.find(
-        {
-            "status": "validated"
-        }
-    ).sort(
+    cases = await db.case_archive.find({}).sort(
         "created_at",
         -1
     ).to_list(length=100)
 
+    response_cases = []
+
+    for case in cases:
+        response_cases.append(
+            await case_to_response(
+                case,
+                user_id
+            )
+        )
+
     return {
-        "cases": [
-            case_to_response(case)
-            for case in cases
-        ]
+        "cases": response_cases
     }
 
 
 # ============================================================
-# 2. GET SINGLE CASE
+# 2. GET MY CASES
+# IMPORTANT:
+# Keep static routes before /{case_id}
+# ============================================================
+
+@router.get("/my")
+async def get_my_cases(
+    user_id: str = Depends(get_current_user_id)
+):
+    db = get_database()
+
+    if not ObjectId.is_valid(user_id):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid user ID"
+        )
+
+    cases = await db.case_archive.find({
+        "author_id": ObjectId(user_id)
+    }).sort(
+        "created_at",
+        -1
+    ).to_list(length=100)
+
+    response_cases = []
+
+    for case in cases:
+        response_cases.append(
+            await case_to_response(
+                case,
+                user_id
+            )
+        )
+
+    return {
+        "cases": response_cases
+    }
+
+
+# ============================================================
+# 3. GET SAVED CASES
+# ============================================================
+
+@router.get("/saved")
+async def get_saved_cases(
+    user_id: str = Depends(get_current_user_id)
+):
+    db = get_database()
+
+    if not ObjectId.is_valid(user_id):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid user ID"
+        )
+
+    saved_records = await db.saved_cases.find({
+        "user_id": ObjectId(user_id)
+    }).sort(
+        "saved_at",
+        -1
+    ).to_list(length=100)
+
+    if not saved_records:
+        return {
+            "cases": []
+        }
+
+    case_ids = [
+        record["case_id"]
+        for record in saved_records
+    ]
+
+    cases = await db.case_archive.find({
+        "_id": {
+            "$in": case_ids
+        }
+    }).to_list(length=100)
+
+    case_map = {
+        str(case["_id"]): case
+        for case in cases
+    }
+
+    response_cases = []
+
+    for record in saved_records:
+        case = case_map.get(
+            str(record["case_id"])
+        )
+
+        if case:
+            response_cases.append(
+                await case_to_response(
+                    case,
+                    user_id
+                )
+            )
+
+    return {
+        "cases": response_cases
+    }
+
+
+# ============================================================
+# 4. GET SINGLE CASE
 # ============================================================
 
 @router.get("/{case_id}")
@@ -117,11 +391,16 @@ async def get_case(
             detail="Case not found"
         )
 
-    return case_to_response(case)
+    return {
+        "case": await case_to_response(
+            case,
+            user_id
+        )
+    }
 
 
 # ============================================================
-# 3. CREATE CASE
+# 5. CREATE CASE / SOLVED CASE POST
 # ============================================================
 
 @router.post("")
@@ -141,28 +420,30 @@ async def create_case(
 
     case = {
         "author_id": ObjectId(user_id),
+
         "title": data.title,
         "description": data.description,
         "diagnosis": data.diagnosis,
         "explanation": data.explanation,
+
         "images": data.images,
 
-        # New cases require validation
+        # New posts are immediately visible,
+        # but start as unvalidated.
         "status": "pending",
 
-        # Voting starts at zero
-        "upvotes": 0,
-        "downvotes": 0,
-        "score": 0,
+        "likes_count": 0,
+        "share_count": 0,
 
-        # Future Learning module
         "is_promoted_to_learning": False,
 
         "created_at": now,
         "updated_at": now
     }
 
-    result = await db.case_archive.insert_one(case)
+    result = await db.case_archive.insert_one(
+        case
+    )
 
     created_case = await db.case_archive.find_one({
         "_id": result.inserted_id
@@ -170,12 +451,15 @@ async def create_case(
 
     return {
         "message": "Case created successfully",
-        "case": case_to_response(created_case)
+        "case": await case_to_response(
+            created_case,
+            user_id
+        )
     }
 
 
 # ============================================================
-# 4. UPDATE OWN CASE
+# 6. UPDATE OWN CASE
 # ============================================================
 
 @router.put("/{case_id}")
@@ -208,7 +492,6 @@ async def update_case(
             detail="Case not found"
         )
 
-    # Only the case owner can edit it
     if str(case["author_id"]) != user_id:
         raise HTTPException(
             status_code=403,
@@ -238,7 +521,9 @@ async def update_case(
             detail="No case data provided"
         )
 
-    update_data["updated_at"] = datetime.now(timezone.utc)
+    update_data["updated_at"] = datetime.now(
+        timezone.utc
+    )
 
     await db.case_archive.update_one(
         {
@@ -255,12 +540,15 @@ async def update_case(
 
     return {
         "message": "Case updated successfully",
-        "case": case_to_response(updated_case)
+        "case": await case_to_response(
+            updated_case,
+            user_id
+        )
     }
 
 
 # ============================================================
-# 5. DELETE OWN CASE
+# 7. DELETE OWN CASE
 # ============================================================
 
 @router.delete("/{case_id}")
@@ -292,25 +580,27 @@ async def delete_case(
             detail="Case not found"
         )
 
-    # Only the owner can delete the case
     if str(case["author_id"]) != user_id:
         raise HTTPException(
             status_code=403,
             detail="You can only delete your own cases"
         )
 
+    case_object_id = ObjectId(case_id)
+
+    # Delete case
     await db.case_archive.delete_one({
-        "_id": ObjectId(case_id)
+        "_id": case_object_id
     })
 
-    # Remove related votes
+    # Delete all likes
     await db.case_votes.delete_many({
-        "case_id": ObjectId(case_id)
+        "case_id": case_object_id
     })
 
-    # Remove related saves
+    # Delete saved references
     await db.saved_cases.delete_many({
-        "case_id": ObjectId(case_id)
+        "case_id": case_object_id
     })
 
     return {
@@ -319,13 +609,21 @@ async def delete_case(
 
 
 # ============================================================
-# 6. VOTE ON CASE
+# 8. LIKE / UNLIKE CASE
+# ============================================================
+# Any authenticated registered user can like.
+#
+# case_votes is currently reused as the case-like
+# relationship collection.
+#
+# Validation:
+# 3 or more likes -> validated
+# below 3 likes -> pending
 # ============================================================
 
-@router.post("/{case_id}/vote")
-async def vote_case(
+@router.post("/{case_id}/like")
+async def like_case(
     case_id: str,
-    data: VoteRequest,
     user_id: str = Depends(get_current_user_id)
 ):
     db = get_database()
@@ -342,14 +640,11 @@ async def vote_case(
             detail="Invalid user ID"
         )
 
-    if data.vote not in ["up", "down"]:
-        raise HTTPException(
-            status_code=400,
-            detail="Vote must be either 'up' or 'down'"
-        )
+    case_object_id = ObjectId(case_id)
+    user_object_id = ObjectId(user_id)
 
     case = await db.case_archive.find_one({
-        "_id": ObjectId(case_id)
+        "_id": case_object_id
     })
 
     if not case:
@@ -358,138 +653,103 @@ async def vote_case(
             detail="Case not found"
         )
 
-    existing_vote = await db.case_votes.find_one({
-        "case_id": ObjectId(case_id),
-        "user_id": ObjectId(user_id)
+    existing_like = await db.case_votes.find_one({
+        "case_id": case_object_id,
+        "user_id": user_object_id
     })
 
-    # --------------------------------------------------------
-    # First vote
-    # --------------------------------------------------------
+    # ========================================================
+    # ALREADY LIKED -> UNLIKE
+    # ========================================================
 
-    if not existing_vote:
-
-        await db.case_votes.insert_one({
-            "case_id": ObjectId(case_id),
-            "user_id": ObjectId(user_id),
-            "vote": data.vote,
-            "created_at": datetime.now(timezone.utc)
-        })
-
-        if data.vote == "up":
-            await db.case_archive.update_one(
-                {"_id": ObjectId(case_id)},
-                {
-                    "$inc": {
-                        "upvotes": 1,
-                        "score": 1
-                    }
-                }
-            )
-
-        else:
-            await db.case_archive.update_one(
-                {"_id": ObjectId(case_id)},
-                {
-                    "$inc": {
-                        "downvotes": 1,
-                        "score": -1
-                    }
-                }
-            )
-
-        return {
-            "message": "Vote recorded successfully",
-            "vote": data.vote
-        }
-
-    # --------------------------------------------------------
-    # Same vote again → remove vote
-    # --------------------------------------------------------
-
-    if existing_vote["vote"] == data.vote:
+    if existing_like:
 
         await db.case_votes.delete_one({
-            "_id": existing_vote["_id"]
+            "_id": existing_like["_id"]
         })
 
-        if data.vote == "up":
+        current_likes = case.get(
+            "likes_count",
+            0
+        )
+
+        # Prevent negative like counts
+        if current_likes > 0:
             await db.case_archive.update_one(
-                {"_id": ObjectId(case_id)},
+                {
+                    "_id": case_object_id
+                },
                 {
                     "$inc": {
-                        "upvotes": -1,
-                        "score": -1
+                        "likes_count": -1
                     }
                 }
             )
 
-        else:
-            await db.case_archive.update_one(
-                {"_id": ObjectId(case_id)},
-                {
-                    "$inc": {
-                        "downvotes": -1,
-                        "score": 1
-                    }
-                }
-            )
+        # Update pending/validated status
+        new_status = await update_case_validation_status(
+            case_object_id
+        )
+
+        updated_case = await db.case_archive.find_one({
+            "_id": case_object_id
+        })
 
         return {
-            "message": "Vote removed successfully"
+            "message": "Case unliked successfully",
+            "liked": False,
+            "likes_count": updated_case.get(
+                "likes_count",
+                0
+            ),
+            "status": new_status
         }
 
-    # --------------------------------------------------------
-    # Change vote
-    # --------------------------------------------------------
+    # ========================================================
+    # NOT LIKED -> LIKE
+    # ========================================================
 
-    old_vote = existing_vote["vote"]
+    await db.case_votes.insert_one({
+        "case_id": case_object_id,
+        "user_id": user_object_id,
+        "created_at": datetime.now(
+            timezone.utc
+        )
+    })
 
-    await db.case_votes.update_one(
+    await db.case_archive.update_one(
         {
-            "_id": existing_vote["_id"]
+            "_id": case_object_id
         },
         {
-            "$set": {
-                "vote": data.vote
+            "$inc": {
+                "likes_count": 1
             }
         }
     )
 
-    if old_vote == "up" and data.vote == "down":
+    # Update pending/validated status
+    new_status = await update_case_validation_status(
+        case_object_id
+    )
 
-        await db.case_archive.update_one(
-            {"_id": ObjectId(case_id)},
-            {
-                "$inc": {
-                    "upvotes": -1,
-                    "downvotes": 1,
-                    "score": -2
-                }
-            }
-        )
-
-    elif old_vote == "down" and data.vote == "up":
-
-        await db.case_archive.update_one(
-            {"_id": ObjectId(case_id)},
-            {
-                "$inc": {
-                    "downvotes": -1,
-                    "upvotes": 1,
-                    "score": 2
-                }
-            }
-        )
+    updated_case = await db.case_archive.find_one({
+        "_id": case_object_id
+    })
 
     return {
-        "message": "Vote updated successfully",
-        "vote": data.vote
+        "message": "Case liked successfully",
+        "liked": True,
+        "likes_count": updated_case.get(
+            "likes_count",
+            0
+        ),
+        "status": new_status
     }
 
 
 # ============================================================
-# 7. SAVE / UNSAVE CASE
+# 9. SAVE / UNSAVE CASE
 # ============================================================
 
 @router.post("/{case_id}/save")
@@ -511,8 +771,11 @@ async def save_case(
             detail="Invalid user ID"
         )
 
+    case_object_id = ObjectId(case_id)
+    user_object_id = ObjectId(user_id)
+
     case = await db.case_archive.find_one({
-        "_id": ObjectId(case_id)
+        "_id": case_object_id
     })
 
     if not case:
@@ -522,11 +785,14 @@ async def save_case(
         )
 
     existing_save = await db.saved_cases.find_one({
-        "case_id": ObjectId(case_id),
-        "user_id": ObjectId(user_id)
+        "case_id": case_object_id,
+        "user_id": user_object_id
     })
 
-    # Already saved → unsave
+    # ========================================================
+    # ALREADY SAVED -> UNSAVE
+    # ========================================================
+
     if existing_save:
 
         await db.saved_cases.delete_one({
@@ -538,45 +804,19 @@ async def save_case(
             "saved": False
         }
 
-    # Not saved → save
+    # ========================================================
+    # NOT SAVED -> SAVE
+    # ========================================================
+
     await db.saved_cases.insert_one({
-        "case_id": ObjectId(case_id),
-        "user_id": ObjectId(user_id),
-        "created_at": datetime.now(timezone.utc)
+        "case_id": case_object_id,
+        "user_id": user_object_id,
+        "saved_at": datetime.now(
+            timezone.utc
+        )
     })
 
     return {
         "message": "Case saved successfully",
         "saved": True
-    }
-
-
-# ============================================================
-# 8. GET MY CASES
-# ============================================================
-
-@router.get("/my")
-async def get_my_cases(
-    user_id: str = Depends(get_current_user_id)
-):
-    db = get_database()
-
-    if not ObjectId.is_valid(user_id):
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid user ID"
-        )
-
-    cases = await db.case_archive.find({
-        "author_id": ObjectId(user_id)
-    }).sort(
-        "created_at",
-        -1
-    ).to_list(length=100)
-
-    return {
-        "cases": [
-            case_to_response(case)
-            for case in cases
-        ]
     }
