@@ -298,19 +298,6 @@ async def create_database_indexes():
 
 
     # ========================================================
-    # MORPHOLOGY MESSAGES
-    # ========================================================
-
-    await db.morphology_messages.create_index(
-        [
-            ("session_id", 1),
-            ("created_at", 1),
-        ],
-        name="morphology_messages_by_session",
-    )
-
-
-    # ========================================================
     # LEARNING SESSIONS
     # ========================================================
 

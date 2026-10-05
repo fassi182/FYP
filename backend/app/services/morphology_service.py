@@ -1,368 +1,137 @@
+﻿"""Adapters for the existing AI implementations; no model or chat logic lives here."""
+import asyncio
+from functools import lru_cache
+from io import BytesIO
+import logging
 import os
-from datetime import datetime, timezone
+from pathlib import Path
+import sys
+from threading import Lock
 
+from dotenv import dotenv_values
+from fastapi import HTTPException
 
-ALLOWED_IMAGE_EXTENSIONS = {
-    ".jpg",
-    ".jpeg",
-    ".png",
-    ".webp",
-}
+REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
+MORPHOLOGY_ROOT = REPOSITORY_ROOT / "AI" / "Morphology"
+MAX_IMAGE_BYTES = 10 * 1024 * 1024
+ALLOWED_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
+logger = logging.getLogger(__name__)
+_model_lock = Lock()
 
 
 def validate_image_file(filename: str | None, content_type: str | None):
-    """
-    Basic file validation only.
-    This does NOT decide whether the image contains a WBC.
-    """
-
-    if not filename:
-        return {
-            "valid": False,
-            "message": "Image filename is missing"
-        }
-
-    filename_lower = filename.lower()
-
-    extension_valid = any(
-        filename_lower.endswith(extension)
-        for extension in ALLOWED_IMAGE_EXTENSIONS
-    )
-
-    if not extension_valid:
-        return {
-            "valid": False,
-            "message": "Only JPG, JPEG, PNG and WEBP images are allowed"
-        }
-
+    if not filename or Path(filename).suffix.lower() not in ALLOWED_IMAGE_EXTENSIONS:
+        return {"valid": False, "message": "Only JPG, JPEG, PNG and WEBP images are allowed"}
     if content_type and not content_type.startswith("image/"):
+        return {"valid": False, "message": "Uploaded file must be an image"}
+    return {"valid": True, "message": "Image file format is valid"}
+
+
+@lru_cache(maxsize=1)
+def _detector():
+    root = str(REPOSITORY_ROOT)
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    from AI.wbc_detector import detector
+    return detector
+
+
+async def validate_wbc_image(image_bytes: bytes, filename: str | None = None):
+    try:
+        detector = _detector()
+    except ImportError as exc:
+        raise HTTPException(503, "Install the backend AI dependencies before analyzing images") from exc
+    detector_env = dotenv_values(REPOSITORY_ROOT / "AI" / "wbc_detector" / ".env")
+    token = os.getenv("HF_TOKEN")
+    if token is None:
+        token = detector_env.get("HF_TOKEN")
+    model = os.getenv("WBC_DETECTOR_MODEL")
+    if model is None:
+        model = detector_env.get("WBC_DETECTOR_MODEL", detector.MODEL)
+    try:
+        return await detector.validate_wbc_image(image_bytes, filename, hf_token=token, model=model)
+    except detector.InvalidImageError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except detector.UncertainImageError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except detector.ConfigurationError as exc:
+        raise HTTPException(503, str(exc)) from exc
+    except detector.WBCDetectionError as exc:
+        # Avoid logging the chained provider exception: it may include request data.
+        logger.warning("WBC detector failed: code=%s provider_status=%s", exc.code, exc.provider_status)
+        status = 504 if exc.code == "timeout" else 502
+        if exc.code in {"model_unavailable", "authentication_failed", "permission_denied", "billing_required", "rate_limited"}:
+            status = 503
+        raise HTTPException(status, str(exc)) from exc
+
+
+@lru_cache(maxsize=1)
+def _morphology_pipeline():
+    # The AI project's documented integration uses top-level config/models/data/utils imports.
+    root = str(MORPHOLOGY_ROOT)
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    from wbc_predictor import WBCPredictor
+    from utils.xai.vit_grad_cam import generate_explanations
+    from config import IMAGE_SIZE
+
+    checkpoint = os.getenv("MORPHOLOGY_CHECKPOINT")
+    if checkpoint:
+        checkpoint = Path(checkpoint)
+        if not checkpoint.is_absolute():
+            checkpoint = REPOSITORY_ROOT / checkpoint
+    else:
+        exported = MORPHOLOGY_ROOT / "outputs" / "wbc_inference.pth"
+        checkpoint = exported if exported.is_file() else None
+    predictor = WBCPredictor(checkpoint_path=checkpoint, device=os.getenv("MORPHOLOGY_DEVICE") or None)
+    return predictor, generate_explanations, IMAGE_SIZE
+
+
+def _analyze(image_bytes: bytes):
+    # Serialize the cached model's prediction and gradient passes.
+    with _model_lock:
+        predictor, explain, image_size = _morphology_pipeline()
+        from PIL import Image, ImageOps
+        with Image.open(BytesIO(image_bytes)) as source:
+            content_type = Image.MIME.get(source.format, "application/octet-stream")
+            image = ImageOps.exif_transpose(source).convert("RGB")
+        # Match inference's bicubic resize; export XAI at model resolution to bound memory.
+        image = image.resize((image_size, image_size), Image.Resampling.BICUBIC)
+        result = explain(image, model=predictor.model)
+        assets = {"original": {"data": image_bytes, "content_type": content_type}}
+        xai_images = []
+        for attribute, cam in result["cams"].items():
+            entry = {"attribute": attribute, "predicted_class": cam["predicted_class"]}
+            for variant, source_key in (
+                ("attention", "attention_overlay"),
+                ("gradient", "gradient_overlay"),
+                ("gradcam", "combined_overlay"),
+            ):
+                key = f"{attribute}_{variant}"
+                buffer = BytesIO()
+                cam[source_key].save(buffer, format="PNG")
+                assets[key] = {"data": buffer.getvalue(), "content_type": "image/png"}
+                entry[f"{variant}_asset"] = key
+            xai_images.append(entry)
         return {
-            "valid": False,
-            "message": "Uploaded file must be an image"
-        }
-
-    return {
-        "valid": True,
-        "message": "Image file format is valid"
-    }
-
-
-# ============================================================
-# AI SERVICE BOUNDARY
-# ============================================================
-#
-# IMPORTANT:
-#
-# These three functions are the ONLY functions that should later
-# need to be replaced by the real AI/model integrations:
-#
-# 1. validate_wbc_image()
-# 2. analyze_wbc_morphology()
-# 3. generate_morphology_chat_response()
-#
-# Routes and frontend should NOT need to change later.
-#
-# ============================================================
-
-
-async def validate_wbc_image(
-    image_bytes: bytes,
-    filename: str | None = None
-):
-    """
-    TEMPORARY WBC validation engine.
-
-    FINAL VERSION:
-        image -> WBC validation model -> structured result
-
-    Development behavior:
-    - empty image = invalid
-    - filename containing `non_wbc` can be used to test rejection
-    - otherwise accepts valid image
-
-    This lets us test BOTH frontend/backend flows before the
-    real WBC validation model is connected.
-    """
-
-    if not image_bytes:
-        return {
-            "is_wbc": False,
-            "confidence": 0.0,
-            "reason": "Image contains no data",
-            "processing_mode": "dummy"
-        }
-
-    # Development test hook.
-    #
-    # Example:
-    # non_wbc_test.jpg
-    #
-    # This can be removed when the real validator is integrated.
-    if filename and (
-        "non_wbc" in filename.lower()
-        or "not_wbc" in filename.lower()
-    ):
-        return {
-            "is_wbc": False,
-            "confidence": 0.96,
-            "reason": (
-                "The development validator did not classify "
-                "this image as a WBC image."
-            ),
-            "processing_mode": "dummy"
-        }
-
-    return {
-        "is_wbc": True,
-        "confidence": 0.95,
-        "reason": (
-            "The development validator classified the uploaded "
-            "image as suitable for WBC morphology analysis."
-        ),
-        "processing_mode": "dummy"
-    }
-
-
-async def analyze_wbc_morphology(
-    image_bytes: bytes,
-    filename: str | None = None
-):
-    """
-    TEMPORARY morphology model.
-
-    FINAL VERSION:
-        WBC image
-            ->
-        morphology/classification model
-            ->
-        WBC type + morphology attributes
-
-    Keep this returned structure when replacing the model,
-    because the chat layer and frontend will depend on it.
-    """
-
-    return {
-        "wbc_type": "Segmented Neutrophil",
-        "confidence": 0.92,
-
-        "attributes": {
-            "nucleus": {
-                "shape": "segmented",
-                "lobes": 4,
-                "chromatin": "condensed"
+            "analysis": {
+                "wbc_type": result["wbc"], "confidence": result["wbc_confidence"],
+                "wbc_probabilities": result["wbc_probabilities"],
+                "attributes": result["attributes"],
+                "attribute_probabilities": result["attribute_probabilities"],
+                "xai_method": "attribute_attention_gradient", "xai_images": xai_images,
+                "processing_mode": "mal_vit",
             },
-
-            "cytoplasm": {
-                "appearance": "pale pink",
-                "amount": "moderate"
-            },
-
-            "granularity": {
-                "present": True,
-                "type": "fine neutrophilic granules"
-            },
-
-            "cell_shape": "round",
-
-            "additional_features": [
-                "multi-lobed nucleus",
-                "fine cytoplasmic granules"
-            ]
-        },
-
-        "processing_mode": "dummy",
-        "analyzed_at": datetime.now(timezone.utc)
-    }
-
-
-async def generate_morphology_chat_response(
-    *,
-    event_type: str,
-    analysis: dict | None = None,
-    validation: dict | None = None,
-    user_message: str | None = None,
-    conversation_history: list | None = None
-):
-    """
-    Conversational-model boundary.
-
-    IMPORTANT:
-    Routes must never manually build morphology explanations.
-
-    Later this function should call the real chatbot / LLM API.
-
-    The function already receives:
-    - validation result
-    - morphology analysis
-    - user question
-    - previous conversation
-
-    Therefore replacing this function with a real LLM requires
-    no route changes.
-
-    Current implementation acts as the temporary development
-    conversational engine.
-    """
-
-    conversation_history = conversation_history or []
-
-    # --------------------------------------------------------
-    # Invalid WBC image
-    # --------------------------------------------------------
-
-    if event_type == "invalid_wbc_image":
-
-        reason = "The uploaded image could not be accepted."
-
-        if validation:
-            reason = validation.get(
-                "reason",
-                reason
-            )
-
-        return {
-            "role": "assistant",
-
-            "content": (
-                f"I couldn't continue with morphology analysis because "
-                f"the uploaded image was not identified as a suitable "
-                f"WBC image. {reason} "
-                f"Please upload a clear microscopic image containing a "
-                f"white blood cell and I'll analyze its morphology."
-            ),
-
-            "processing_mode": "dummy_chat_model"
+            "assets": assets,
         }
 
-    # --------------------------------------------------------
-    # Successful morphology analysis
-    # --------------------------------------------------------
 
-    if event_type == "analysis_completed":
-
-        if not analysis:
-            return {
-                "role": "assistant",
-                "content": (
-                    "The image was accepted, but no morphology "
-                    "analysis result was available."
-                ),
-                "processing_mode": "dummy_chat_model"
-            }
-
-        wbc_type = analysis.get(
-            "wbc_type",
-            "Unclassified WBC"
-        )
-
-        confidence = analysis.get(
-            "confidence",
-            0
-        )
-
-        attributes = analysis.get(
-            "attributes",
-            {}
-        )
-
-        nucleus = attributes.get(
-            "nucleus",
-            {}
-        )
-
-        granularity = attributes.get(
-            "granularity",
-            {}
-        )
-
-        return {
-            "role": "assistant",
-
-            "content": (
-                f"I analyzed the uploaded WBC image. "
-                f"The morphology model classified it as a "
-                f"{wbc_type} with approximately "
-                f"{round(confidence * 100)}% confidence. "
-                f"The nucleus appears {nucleus.get('shape', 'unclassified')} "
-                f"with {nucleus.get('lobes', 'unknown')} lobes, and "
-                f"{granularity.get('type', 'granularity information was unavailable')} "
-                f"was observed. "
-                f"You can ask me questions about this cell, its morphology, "
-                f"or why the model classified it this way."
-            ),
-
-            "processing_mode": "dummy_chat_model"
-        }
-
-    # --------------------------------------------------------
-    # Follow-up conversation
-    # --------------------------------------------------------
-
-    if event_type == "follow_up":
-
-        if not analysis:
-            return {
-                "role": "assistant",
-
-                "content": (
-                    "Please upload and successfully analyze a WBC image "
-                    "before asking morphology-specific questions."
-                ),
-
-                "processing_mode": "dummy_chat_model"
-            }
-
-        wbc_type = analysis.get(
-            "wbc_type",
-            "the detected WBC"
-        )
-
-        attributes = analysis.get(
-            "attributes",
-            {}
-        )
-
-        nucleus = attributes.get(
-            "nucleus",
-            {}
-        )
-
-        granularity = attributes.get(
-            "granularity",
-            {}
-        )
-
-        cytoplasm = attributes.get(
-            "cytoplasm",
-            {}
-        )
-
-        question = (
-            user_message.strip()
-            if user_message
-            else ""
-        )
-
-        return {
-            "role": "assistant",
-
-            "content": (
-                f"Regarding your question: \"{question}\" — "
-                f"the current morphology result identified the cell as "
-                f"{wbc_type}. The detected features include a "
-                f"{nucleus.get('shape', 'not specified')} nucleus, "
-                f"{nucleus.get('lobes', 'an unspecified number of')} lobes, "
-                f"{granularity.get('type', 'no specified granularity pattern')}, "
-                f"and {cytoplasm.get('appearance', 'an unspecified')} cytoplasmic "
-                f"appearance. These are the morphology features available "
-                f"from the current analysis."
-            ),
-
-            "processing_mode": "dummy_chat_model"
-        }
-
-    return {
-        "role": "assistant",
-        "content": "Unable to generate a morphology response.",
-        "processing_mode": "dummy_chat_model"
-    }
+async def analyze_wbc_morphology(image_bytes: bytes, filename: str | None = None):
+    try:
+        return await asyncio.to_thread(_analyze, image_bytes)
+    except (ImportError, FileNotFoundError) as exc:
+        logger.exception("Morphology dependencies or trained weights are unavailable")
+        raise HTTPException(503, "Morphology model dependencies or trained weights are unavailable") from exc
+    except Exception as exc:
+        logger.exception("Morphology prediction/XAI failed")
+        raise HTTPException(500, "Morphology analysis failed; please try again") from exc

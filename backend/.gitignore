@@ -1,4 +1,7 @@
 venv/
+.venv/
+.test-deps/
+.pytest_cache/
 .env
 __pycache__/
 *.pyc

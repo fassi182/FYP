@@ -1,0 +1,4 @@
+# Install from the repository root: python -m pip install -r backend/requirements-ai.txt
+-r requirements.txt
+-r ../AI/Morphology/requirements-inference.txt
+-r ../AI/wbc_detector/requirements.txt
