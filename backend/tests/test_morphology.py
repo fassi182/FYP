@@ -233,30 +233,30 @@ def test_detector_adapter_translates_real_error_types(monkeypatch, name, status)
     detector = service._detector()
     call = AsyncMock(side_effect=getattr(detector, name)("test failure"))
     monkeypatch.setattr(detector, "validate_wbc_image", call)
-    monkeypatch.setenv("HF_TOKEN", "test-only")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-only")
     monkeypatch.delenv("WBC_DETECTOR_MODEL", raising=False)
     monkeypatch.setattr(service, "dotenv_values", lambda path: {"WBC_DETECTOR_MODEL": "test/model"})
     with pytest.raises(HTTPException) as error:
         asyncio.run(service.validate_wbc_image(b"image", "cell.jpg"))
     assert error.value.status_code == status
-    call.assert_awaited_once_with(b"image", "cell.jpg", hf_token="test-only", model="test/model")
+    call.assert_awaited_once_with(b"image", "cell.jpg", api_key="test-only", model="test/model")
 
 
 def test_detector_configuration_fallback_and_environment_priority(monkeypatch):
     detector = service._detector()
     call = AsyncMock(return_value={"is_wbc": False})
     monkeypatch.setattr(detector, "validate_wbc_image", call)
-    monkeypatch.delenv("HF_TOKEN", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.delenv("WBC_DETECTOR_MODEL", raising=False)
     monkeypatch.setattr(service, "dotenv_values", lambda path: {
-        "HF_TOKEN": "file-token", "WBC_DETECTOR_MODEL": "file/model",
+        "GEMINI_API_KEY": "file-key", "WBC_DETECTOR_MODEL": "file/model",
     })
     asyncio.run(service.validate_wbc_image(b"image", "cell.jpg"))
-    call.assert_awaited_with(b"image", "cell.jpg", hf_token="file-token", model="file/model")
-    monkeypatch.setenv("HF_TOKEN", "environment-token")
+    call.assert_awaited_with(b"image", "cell.jpg", api_key="file-key", model="file/model")
+    monkeypatch.setenv("GEMINI_API_KEY", "environment-key")
     monkeypatch.setenv("WBC_DETECTOR_MODEL", "environment/model")
     asyncio.run(service.validate_wbc_image(b"image", "cell.jpg"))
-    call.assert_awaited_with(b"image", "cell.jpg", hf_token="environment-token", model="environment/model")
+    call.assert_awaited_with(b"image", "cell.jpg", api_key="environment-key", model="environment/model")
 
 
 @pytest.mark.parametrize("code,status", [("model_unavailable", 503), ("permission_denied", 503),

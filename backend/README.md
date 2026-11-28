@@ -14,7 +14,7 @@ cd backend
 
 Configure MongoDB in `backend/.env` using `.env.example`. The MongoDB account needs access to the morphology session collection and GridFS collections, including index creation, reads, writes, and deletion.
 
-WBC detection uses `HF_TOKEN` and `WBC_DETECTOR_MODEL` from the process/backend environment, falling back to `AI/wbc_detector/.env`. The detector configuration currently selects `Qwen/Qwen2.5-VL-72B-Instruct`; the original 3B model was rejected by the router as unavailable through the account's enabled providers. The token is never returned by the API. Detection sends the uploaded image to the existing Hugging Face provider and needs network access and available inference credits. The morphology classifier and XAI run locally.
+WBC screening uses Google's Gemini API. Set `GEMINI_API_KEY` in `backend/.env` (or `AI/wbc_detector/.env` as a fallback); optionally set `WBC_DETECTOR_MODEL` to override the detector's default Gemini vision model. The API key is never returned by the API. Screening needs internet access and Gemini API availability. The morphology classifier and XAI run locally.
 
 `MORPHOLOGY_DEVICE` optionally selects `cpu` or `cuda`. `MORPHOLOGY_CHECKPOINT` optionally selects a checkpoint, relative to the repository root or as an absolute path. The default uses `AI/Morphology/outputs/wbc_inference.pth` when present; otherwise the AI project's existing loader selects its trained checkpoints. The model is cached once per server process. Restart after changing weights or settings.
 
@@ -60,4 +60,4 @@ npm run typecheck
 node --test --test-isolation=none tests/api.test.cjs tests/ui-flows.test.cjs
 ```
 
-The backend tests isolate AI/provider and persistence calls; detector tests mock remote inference. A separate real local-model smoke test returned 11 attributes, 11 sets of XAI maps, and 34 assets including the original image. Synthetic-data verification against MongoDB/GridFS checked upload, history, image retrieval, deletion, and chunk cleanup. No medical sample was sent to MongoDB for that storage test. Live Hugging Face connectivity was subsequently verified using generated non-medical images: a synthetic document returned OTHER/is_wbc=false and a blank image returned uncertainty. The medical sample upload remains untested following the approval-review block. Browser/device interaction remains a manual acceptance check.
+The backend tests isolate AI/provider and persistence calls; detector tests mock remote inference. A separate real local-model smoke test returned 11 attributes, 11 sets of XAI maps, and 34 assets including the original image. Synthetic-data verification against MongoDB/GridFS checked upload, history, image retrieval, deletion, and chunk cleanup. Live Gemini connectivity should be verified separately with a non-medical image. Browser/device interaction remains a manual acceptance check.

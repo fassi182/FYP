@@ -42,14 +42,12 @@ async def validate_wbc_image(image_bytes: bytes, filename: str | None = None):
     except ImportError as exc:
         raise HTTPException(503, "Install the backend AI dependencies before analyzing images") from exc
     detector_env = dotenv_values(REPOSITORY_ROOT / "AI" / "wbc_detector" / ".env")
-    token = os.getenv("HF_TOKEN")
-    if token is None:
-        token = detector_env.get("HF_TOKEN")
+    api_key = os.getenv("GEMINI_API_KEY") or detector_env.get("GEMINI_API_KEY")
     model = os.getenv("WBC_DETECTOR_MODEL")
     if model is None:
         model = detector_env.get("WBC_DETECTOR_MODEL", detector.MODEL)
     try:
-        return await detector.validate_wbc_image(image_bytes, filename, hf_token=token, model=model)
+        return await detector.validate_wbc_image(image_bytes, filename, api_key=api_key, model=model)
     except detector.InvalidImageError as exc:
         raise HTTPException(400, str(exc)) from exc
     except detector.UncertainImageError as exc:

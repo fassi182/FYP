@@ -4,10 +4,10 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hemahub-wbc-detector"
-version = "0.1.0"
-description = "Qwen WBC image validation for HemaHub"
+version = "0.2.0"
+description = "Gemini API WBC image validation for HemaHub"
 requires-python = ">=3.10"
-dependencies = ["huggingface_hub>=0.36.2,<2", "Pillow>=10.2,<13", "python-dotenv>=1,<2"]
+dependencies = ["google-genai>=1.0.0", "Pillow>=10.2,<13", "python-dotenv>=1,<2"]
 
 [project.scripts]
 wbc-detect = "wbc_detector.detector:main"
