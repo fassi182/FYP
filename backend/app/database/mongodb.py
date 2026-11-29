@@ -161,6 +161,34 @@ async def create_database_indexes():
         name="cases_by_status",
     )
 
+    # One private conversation per reviewer and published case.
+    await db.case_reviews.create_index(
+        [("case_id", 1), ("reviewer_id", 1)],
+        unique=True,
+        name="unique_case_review_case_reviewer",
+    )
+    await db.case_reviews.create_index(
+        [("author_id", 1), ("updated_at", -1)],
+        name="case_reviews_by_author",
+    )
+    await db.case_reviews.create_index(
+        [("reviewer_id", 1), ("updated_at", -1)],
+        name="case_reviews_by_reviewer",
+    )
+    await db.case_review_messages.create_index(
+        [("review_id", 1), ("created_at", 1), ("_id", 1)],
+        name="case_review_messages_chronological",
+    )
+
+    # Supports bounded startup recovery of abandoned or failed attachment deletes.
+    await db["case_attachments.files"].create_index(
+        [
+            ("metadata.storage_state", 1),
+            ("uploadDate", 1),
+        ],
+        name="case_attachments_cleanup_state",
+    )
+
 
     # ========================================================
     # CASE LIKES

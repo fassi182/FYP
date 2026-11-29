@@ -1,11 +1,21 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, File, HTTPException, Response, UploadFile
 from pydantic import BaseModel
 from bson import ObjectId
+from datetime import datetime, timezone
+import logging
+from gridfs.errors import NoFile
 
 from app.core.security import get_current_user_id
 from app.database.mongodb import get_database
 from app.services.permission_service import (
     sync_user_institutional_identity,
+)
+from app.services.case_attachment_storage import MAX_ATTACHMENT_BYTES, validate_case_attachment
+from app.services.profile_avatar_storage import (
+    delete_profile_avatar_file,
+    read_profile_avatar,
+    save_profile_avatar,
+    set_profile_avatar_state,
 )
 
 
@@ -13,6 +23,7 @@ router = APIRouter(
     prefix="/users",
     tags=["Users"]
 )
+logger = logging.getLogger(__name__)
 
 
 # ============================================================
@@ -97,6 +108,133 @@ async def get_and_sync_user(db, user_id: str):
         )
 
     return user
+
+
+def avatar_url(user):
+    if not user.get("avatar_file_id"):
+        return None
+    version = user["avatar_file_id"]
+    return f"/users/{user['_id']}/avatar?v={version}"
+
+
+@router.post("/me/avatar")
+async def upload_my_avatar(
+    avatar: UploadFile = File(...),
+    user_id: str = Depends(get_current_user_id),
+):
+    if not ObjectId.is_valid(user_id):
+        raise HTTPException(status_code=400, detail="Invalid user ID")
+    data = await avatar.read(MAX_ATTACHMENT_BYTES + 1)
+    await avatar.close()
+    if not data:
+        raise HTTPException(status_code=400, detail="The profile photo is empty")
+    if len(data) > MAX_ATTACHMENT_BYTES:
+        raise HTTPException(status_code=413, detail="The profile photo must be no larger than 10 MiB")
+    validated = validate_case_attachment(avatar.filename, avatar.content_type, data)
+    if not validated["content_type"].startswith("image/"):
+        raise HTTPException(status_code=400, detail="Choose a JPG, PNG, or WEBP profile photo")
+
+    db = get_database()
+    user_object_id = ObjectId(user_id)
+    user = await db.users.find_one({"_id": user_object_id})
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+    previous_file_id = user.get("avatar_file_id")
+    file_id = await save_profile_avatar(
+        db,
+        user_id=user_object_id,
+        extension=validated["extension"],
+        data=data,
+    )
+    now = datetime.now(timezone.utc)
+    try:
+        if isinstance(previous_file_id, ObjectId):
+            await set_profile_avatar_state(db, previous_file_id, "cleanup_pending")
+        result = await db.users.update_one(
+            {"_id": user_object_id},
+            {
+                "$set": {
+                    "avatar_file_id": file_id,
+                    "avatar_filename": validated["filename"],
+                    "avatar_content_type": validated["content_type"],
+                    "avatar_updated_at": now,
+                }
+            },
+        )
+        if not result.modified_count:
+            raise HTTPException(status_code=404, detail="User not found")
+    except Exception:
+        try:
+            await delete_profile_avatar_file(db, file_id)
+        except Exception:
+            await set_profile_avatar_state(db, file_id, "cleanup_pending")
+        raise
+
+    await set_profile_avatar_state(db, file_id, "attached")
+    if isinstance(previous_file_id, ObjectId):
+        try:
+            await delete_profile_avatar_file(db, previous_file_id)
+        except Exception:
+            logger.exception("Old profile photo cleanup is pending for user %s", user_id)
+    user = await db.users.find_one({"_id": user_object_id})
+    return {"message": "Profile photo updated", "avatar_url": avatar_url(user)}
+
+
+@router.delete("/me/avatar")
+async def delete_my_avatar(user_id: str = Depends(get_current_user_id)):
+    if not ObjectId.is_valid(user_id):
+        raise HTTPException(status_code=400, detail="Invalid user ID")
+    db = get_database()
+    user_object_id = ObjectId(user_id)
+    user = await db.users.find_one({"_id": user_object_id})
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+    file_id = user.get("avatar_file_id")
+    if isinstance(file_id, ObjectId):
+        await set_profile_avatar_state(db, file_id, "cleanup_pending")
+    await db.users.update_one(
+        {"_id": user_object_id},
+        {
+            "$unset": {
+                "avatar_file_id": "",
+                "avatar_filename": "",
+                "avatar_content_type": "",
+            },
+            "$set": {"avatar_updated_at": datetime.now(timezone.utc)},
+        },
+    )
+    cleanup_pending = False
+    if isinstance(file_id, ObjectId):
+        try:
+            await delete_profile_avatar_file(db, file_id)
+        except Exception:
+            cleanup_pending = True
+            logger.exception("Profile photo cleanup is pending for user %s", user_id)
+    return {"message": "Profile photo removed", "cleanup_pending": cleanup_pending}
+
+
+@router.get("/{target_user_id}/avatar")
+async def get_user_avatar(
+    target_user_id: str,
+    current_user_id: str = Depends(get_current_user_id),
+):
+    del current_user_id
+    if not ObjectId.is_valid(target_user_id):
+        raise HTTPException(status_code=400, detail="Invalid user ID")
+    db = get_database()
+    user = await db.users.find_one({"_id": ObjectId(target_user_id)})
+    file_id = user.get("avatar_file_id") if user else None
+    if not user or not isinstance(file_id, ObjectId):
+        raise HTTPException(status_code=404, detail="Profile photo not found")
+    try:
+        data = await read_profile_avatar(db, file_id)
+    except NoFile as exc:
+        raise HTTPException(status_code=404, detail="Profile photo not found") from exc
+    return Response(
+        data,
+        media_type=user.get("avatar_content_type", "image/jpeg"),
+        headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
+    )
 
 
 # ============================================================
@@ -185,6 +323,7 @@ async def update_my_profile(
             "email": user.get("email"),
 
             "name": user.get("name"),
+            "avatar_url": avatar_url(user),
             "education": user.get("education"),
             "experience": user.get("experience"),
 
@@ -248,6 +387,7 @@ async def get_my_profile(
         "email": user.get("email"),
 
         "name": user.get("name"),
+        "avatar_url": avatar_url(user),
         "education": user.get("education"),
         "experience": user.get("experience"),
 
@@ -338,6 +478,7 @@ async def get_profile_summary(
 
             "name": user.get("name"),
             "email": user.get("email"),
+            "avatar_url": avatar_url(user),
 
             "education": user.get("education"),
             "experience": user.get("experience"),
@@ -438,6 +579,7 @@ async def get_public_profile(
             "user_id": str(user["_id"]),
 
             "name": user.get("name"),
+            "avatar_url": avatar_url(user),
             "education": user.get("education"),
             "experience": user.get("experience"),
 

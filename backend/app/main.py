@@ -4,16 +4,21 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.database.mongodb import (
     check_database_connection,
     create_database_indexes,
+    get_database,
 )
 
 from app.routes.organizations import router as organizations_router
 from app.routes.auth import router as auth_router
 from app.routes.users import router as users_router
 from app.routes.cases import router as cases_router
+from app.routes.case_reviews import router as case_reviews_router
 from app.routes.challenges import router as challenges_router
 from app.routes.cbc import router as cbc_router
 from app.routes.morphology import router as morphology_router
 from app.routes.learning import router as learning_router
+from app.services.case_attachment_storage import recover_case_attachment_cleanup
+from app.services.challenge_attachment_storage import recover_challenge_attachment_cleanup
+from app.services.profile_avatar_storage import recover_profile_avatar_cleanup
 
 
 # ============================================================
@@ -61,6 +66,9 @@ async def startup_event():
 
     await check_database_connection()
     await create_database_indexes()
+    await recover_case_attachment_cleanup(get_database())
+    await recover_challenge_attachment_cleanup(get_database())
+    await recover_profile_avatar_cleanup(get_database())
 
 
 # ============================================================
@@ -83,6 +91,7 @@ app.include_router(organizations_router)
 app.include_router(auth_router)
 app.include_router(users_router)
 app.include_router(cases_router)
+app.include_router(case_reviews_router)
 app.include_router(challenges_router)
 app.include_router(cbc_router)
 app.include_router(morphology_router)

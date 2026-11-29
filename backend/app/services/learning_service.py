@@ -45,7 +45,7 @@ async def retrieve_validated_cases(
     TEMPORARY RETRIEVAL ENGINE.
 
     REAL:
-        Uses actual validated Case Archive posts.
+        Uses published Case Archive posts and legacy validated posts.
 
     TEMPORARY:
         Relevance ranking uses keyword matching.
@@ -54,7 +54,7 @@ async def retrieve_validated_cases(
         embeddings / vector search / RAG.
 
     IMPORTANT:
-        Only validated cases can become Learning references.
+        Published cases and legacy validated cases can become Learning references.
     """
 
     keywords = _question_keywords(question)
@@ -63,7 +63,7 @@ async def retrieve_validated_cases(
         return []
 
     cases = await db.case_archive.find({
-        "status": "validated"
+        "status": {"$in": ["published", "validated"]}
     }).sort(
         "created_at",
         -1
@@ -79,7 +79,9 @@ async def retrieve_validated_cases(
             str(case.get("title", "")),
             str(case.get("description", "")),
             str(case.get("diagnosis", "")),
-            str(case.get("explanation", ""))
+            str(case.get("explanation", "")),
+            str(case.get("category", "")),
+            str(case.get("custom_category", ""))
         ]).lower()
 
         score = 0
@@ -179,8 +181,7 @@ async def generate_learning_response(
 
         if diagnosis:
             answer_parts.append(
-                f"A relevant validated Case Archive "
-                f"entry discusses {diagnosis}."
+                f"A relevant Case Archive entry discusses {diagnosis}."
             )
 
         if explanation:
@@ -191,7 +192,7 @@ async def generate_learning_response(
 
         answer_parts.append(
             f"I found {len(retrieved_cases)} "
-            f"relevant validated case reference(s), "
+            f"relevant Case Archive reference(s), "
             f"including \"{title}\". "
             f"You can ask a follow-up question and "
             f"I'll continue using the available context."
@@ -210,7 +211,7 @@ async def generate_learning_response(
     return {
         "content": (
             f"You asked: \"{user_message}\". "
-            f"I couldn't find a sufficiently relevant validated "
+            f"I couldn't find a sufficiently relevant "
             f"Case Archive entry for this question. "
             f"The current development chatbot does not yet use "
             f"the final medical language model, so its general "

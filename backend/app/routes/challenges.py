@@ -1,10 +1,31 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile
 from pydantic import BaseModel, Field
 from bson import ObjectId
 from datetime import datetime, timezone
+import logging
+import re
+from urllib.parse import quote
+from gridfs.errors import NoFile
 
 from app.database.mongodb import get_database
 from app.core.security import get_current_user_id
+from app.services.case_attachment_storage import (
+    MAX_ATTACHMENT_BYTES,
+    MAX_ATTACHMENTS_PER_CASE,
+    MAX_FILES_PER_UPLOAD,
+    MAX_UPLOAD_BYTES,
+    validate_case_attachment,
+)
+from app.services.challenge_attachment_storage import (
+    delete_challenge_attachment_file,
+    read_challenge_attachment,
+    rollback_challenge_attachment_uploads,
+    save_challenge_attachment,
+    set_challenge_attachment_state,
+)
+
+
+logger = logging.getLogger(__name__)
 
 
 router = APIRouter(
@@ -112,6 +133,18 @@ async def challenge_to_response(
             "documents",
             []
         ),
+        "attachments": [
+            {
+                "id": attachment["id"],
+                "filename": attachment["filename"],
+                "content_type": attachment["content_type"],
+                "size": attachment["size"],
+                "created_at": attachment.get("created_at"),
+                "url": f"/challenges/{challenge['_id']}/attachments/{attachment['id']}",
+            }
+            for attachment in challenge.get("attachments", [])
+            if all(key in attachment for key in ("id", "filename", "content_type", "size"))
+        ],
 
         "comments_count": challenge.get(
             "comments_count",
@@ -326,6 +359,197 @@ async def get_challenge(
     }
 
 
+@router.get("/{challenge_id}/attachments/{attachment_id}")
+async def get_challenge_attachment(
+    challenge_id: str,
+    attachment_id: str,
+    download: bool = Query(False),
+    user_id: str = Depends(get_current_user_id),
+):
+    del user_id
+    if not ObjectId.is_valid(challenge_id) or not ObjectId.is_valid(attachment_id):
+        raise HTTPException(status_code=400, detail="Invalid challenge attachment ID")
+    db = get_database()
+    challenge = await db.challenges.find_one({"_id": ObjectId(challenge_id)})
+    if not challenge:
+        raise HTTPException(status_code=404, detail="Discussion not found")
+    attachment = next(
+        (item for item in challenge.get("attachments", []) if item.get("id") == attachment_id),
+        None,
+    )
+    if not attachment or not isinstance(attachment.get("file_id"), ObjectId):
+        raise HTTPException(status_code=404, detail="Attachment not found")
+    try:
+        data = await read_challenge_attachment(db, attachment["file_id"])
+    except NoFile as exc:
+        raise HTTPException(status_code=404, detail="Attachment not found") from exc
+    filename = re.sub(r'[\r\n"\\]', "_", attachment["filename"])
+    fallback = re.sub(r"[^A-Za-z0-9._ -]", "_", filename) or "attachment"
+    disposition = "attachment" if download else "inline"
+    headers = {
+        "Cache-Control": "private, no-store",
+        "Content-Disposition": (
+            f"{disposition}; filename=\"{fallback}\"; "
+            f"filename*=UTF-8''{quote(attachment['filename'])}"
+        ),
+        "X-Content-Type-Options": "nosniff",
+    }
+    if attachment["content_type"] == "application/pdf":
+        headers["Content-Security-Policy"] = "sandbox"
+    return Response(data, media_type=attachment["content_type"], headers=headers)
+
+
+@router.post("/{challenge_id}/attachments")
+async def upload_challenge_attachments(
+    challenge_id: str,
+    attachments: list[UploadFile] = File(...),
+    user_id: str = Depends(get_current_user_id),
+):
+    if not ObjectId.is_valid(challenge_id) or not ObjectId.is_valid(user_id):
+        raise HTTPException(status_code=400, detail="Invalid discussion or user ID")
+    if not attachments:
+        raise HTTPException(status_code=400, detail="Select at least one attachment")
+    if len(attachments) > MAX_FILES_PER_UPLOAD:
+        raise HTTPException(status_code=413, detail="Upload no more than 10 files at once")
+
+    db = get_database()
+    challenge_object_id = ObjectId(challenge_id)
+    author_object_id = ObjectId(user_id)
+    challenge = await db.challenges.find_one({"_id": challenge_object_id})
+    if not challenge:
+        raise HTTPException(status_code=404, detail="Discussion not found")
+    if challenge.get("author_id") != author_object_id:
+        raise HTTPException(status_code=403, detail="Only the discussion author can add attachments")
+    if len(challenge.get("attachments", [])) + len(attachments) > MAX_ATTACHMENTS_PER_CASE:
+        raise HTTPException(status_code=413, detail="A discussion can have no more than 10 attachments")
+
+    total_bytes = 0
+    uploaded_file_ids = []
+    attachment_records = []
+    try:
+        for upload in attachments:
+            data = await upload.read(MAX_ATTACHMENT_BYTES + 1)
+            if not data:
+                raise HTTPException(status_code=400, detail="An attachment is empty")
+            if len(data) > MAX_ATTACHMENT_BYTES:
+                raise HTTPException(status_code=413, detail="Each attachment must be no larger than 10 MiB")
+            total_bytes += len(data)
+            if total_bytes > MAX_UPLOAD_BYTES:
+                raise HTTPException(status_code=413, detail="The total upload must be no larger than 50 MiB")
+            validated = validate_case_attachment(upload.filename, upload.content_type, data)
+            attachment_id = str(ObjectId())
+            file_id = await save_challenge_attachment(
+                db,
+                challenge_id=challenge_object_id,
+                author_id=author_object_id,
+                attachment_id=attachment_id,
+                filename=validated["filename"],
+                extension=validated["extension"],
+                content_type=validated["content_type"],
+                data=data,
+            )
+            uploaded_file_ids.append(file_id)
+            attachment_records.append({
+                "id": attachment_id,
+                "file_id": file_id,
+                "filename": validated["filename"],
+                "content_type": validated["content_type"],
+                "size": len(data),
+                "created_at": datetime.now(timezone.utc),
+            })
+
+        update_result = await db.challenges.update_one(
+            {
+                "_id": challenge_object_id,
+                "author_id": author_object_id,
+                "$expr": {
+                    "$lte": [
+                        {"$size": {"$ifNull": ["$attachments", []]}},
+                        MAX_ATTACHMENTS_PER_CASE - len(attachment_records),
+                    ]
+                },
+            },
+            {
+                "$push": {"attachments": {"$each": attachment_records}},
+                "$set": {"updated_at": datetime.now(timezone.utc)},
+            },
+        )
+        if not update_result.modified_count:
+            raise HTTPException(status_code=409, detail="Discussion attachment limit reached; refresh and try again")
+    except Exception:
+        try:
+            current = await db.challenges.find_one({"_id": challenge_object_id})
+            referenced = {
+                item.get("file_id") for item in (current or {}).get("attachments", [])
+            }
+            await rollback_challenge_attachment_uploads(
+                db, [file_id for file_id in uploaded_file_ids if file_id not in referenced]
+            )
+        except Exception:
+            logger.exception("Could not verify Discussion upload rollback; staged files are retained")
+        raise
+    finally:
+        for upload in attachments:
+            await upload.close()
+
+    for file_id in uploaded_file_ids:
+        try:
+            await set_challenge_attachment_state(db, file_id, "attached")
+        except Exception:
+            logger.exception("Could not finalize Discussion attachment %s", file_id)
+    updated = await db.challenges.find_one({"_id": challenge_object_id})
+    return {
+        "message": "Discussion attachments uploaded successfully",
+        "challenge": await challenge_to_response(updated, user_id),
+    }
+
+
+@router.delete("/{challenge_id}/attachments/{attachment_id}")
+async def remove_challenge_attachment(
+    challenge_id: str,
+    attachment_id: str,
+    user_id: str = Depends(get_current_user_id),
+):
+    if not ObjectId.is_valid(user_id):
+        raise HTTPException(status_code=400, detail="Invalid user ID")
+    if not ObjectId.is_valid(challenge_id):
+        raise HTTPException(status_code=400, detail="Invalid discussion ID")
+    db = get_database()
+    challenge = await db.challenges.find_one({"_id": ObjectId(challenge_id)})
+    if not challenge:
+        raise HTTPException(status_code=404, detail="Discussion not found")
+    if challenge.get("author_id") != ObjectId(user_id):
+        raise HTTPException(status_code=403, detail="Only the discussion author can remove attachments")
+    attachment = next(
+        (item for item in challenge.get("attachments", []) if item.get("id") == attachment_id),
+        None,
+    )
+    if not attachment:
+        raise HTTPException(status_code=404, detail="Attachment not found")
+    file_id = attachment.get("file_id")
+    if isinstance(file_id, ObjectId):
+        await set_challenge_attachment_state(db, file_id, "cleanup_pending")
+    result = await db.challenges.update_one(
+        {"_id": challenge["_id"], "author_id": ObjectId(user_id), "attachments.id": attachment_id},
+        {
+            "$pull": {"attachments": {"id": attachment_id}},
+            "$set": {"updated_at": datetime.now(timezone.utc)},
+        },
+    )
+    if not result.modified_count:
+        if isinstance(file_id, ObjectId):
+            await set_challenge_attachment_state(db, file_id, "attached")
+        raise HTTPException(status_code=409, detail="Attachment changed; refresh and try again")
+    cleanup_pending = False
+    if isinstance(file_id, ObjectId):
+        try:
+            await delete_challenge_attachment_file(db, file_id)
+        except Exception:
+            cleanup_pending = True
+            logger.exception("Discussion attachment %s cleanup is pending", attachment_id)
+    return {"message": "Discussion attachment removed", "cleanup_pending": cleanup_pending}
+
+
 # ============================================================
 # 5. CREATE CHALLENGE
 # ============================================================
@@ -490,9 +714,21 @@ async def delete_challenge(
             detail="You can only delete your own challenges"
         )
 
+    attachment_file_ids = [
+        attachment.get("file_id")
+        for attachment in challenge.get("attachments", [])
+        if isinstance(attachment.get("file_id"), ObjectId)
+    ]
+    for file_id in attachment_file_ids:
+        await set_challenge_attachment_state(db, file_id, "cleanup_pending")
     await db.challenges.delete_one({
         "_id": ObjectId(challenge_id)
     })
+    for file_id in attachment_file_ids:
+        try:
+            await delete_challenge_attachment_file(db, file_id)
+        except Exception:
+            logger.exception("Discussion attachment %s cleanup is pending", file_id)
 
     # Delete all comments and replies
     await db.challenge_comments.delete_many({
