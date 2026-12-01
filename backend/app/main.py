@@ -12,6 +12,7 @@ from app.routes.auth import router as auth_router
 from app.routes.users import router as users_router
 from app.routes.cases import router as cases_router
 from app.routes.case_reviews import router as case_reviews_router
+from app.routes.ai_analysis_reviews import router as ai_analysis_reviews_router
 from app.routes.challenges import router as challenges_router
 from app.routes.cbc import router as cbc_router
 from app.routes.morphology import router as morphology_router
@@ -92,6 +93,7 @@ app.include_router(auth_router)
 app.include_router(users_router)
 app.include_router(cases_router)
 app.include_router(case_reviews_router)
+app.include_router(ai_analysis_reviews_router)
 app.include_router(challenges_router)
 app.include_router(cbc_router)
 app.include_router(morphology_router)

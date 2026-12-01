@@ -110,6 +110,7 @@ def harness(monkeypatch):
     monkeypatch.setattr(routes, "save_assets", saved)
     monkeypatch.setattr(routes, "delete_assets", deleted)
     monkeypatch.setattr(routes, "read_asset", AsyncMock(return_value=b"png-data"))
+    monkeypatch.setattr(routes, "create_saved_analysis", AsyncMock(return_value={"id": str(ObjectId())}))
     app = FastAPI()
     app.include_router(routes.router)
     app.dependency_overrides[routes.get_current_user_id] = lambda: user_id
@@ -133,6 +134,8 @@ def test_analysis_history_assets_and_delete(harness):
     session = body["session"]
     assert session["status"] == "completed"
     assert session["analysis"]["wbc_type"] == "Basophil"
+    # The immutable snapshot receives the exact route analysis payload.
+    routes.create_saved_analysis.assert_awaited_once()
     assert "assets" not in session
     assert h.client.get(f"/morphology/sessions/{h.sid}").json()["session"] == session
     history = h.client.get("/morphology/sessions").json()

@@ -326,6 +326,77 @@ async def create_database_indexes():
 
 
     # ========================================================
+    # SAVED AI ANALYSES
+    # ========================================================
+
+    await db.ai_analyses.create_index(
+        [
+            ("sender_id", 1),
+            ("created_at", -1),
+        ],
+        name="ai_analyses_by_sender",
+    )
+
+    await db.ai_analyses.create_index(
+        [
+            ("source_module", 1),
+            ("source_record_id", 1),
+        ],
+        name="ai_analyses_by_source_record",
+    )
+    await db.ai_analyses.create_index(
+        "source_key",
+        unique=True,
+        partialFilterExpression={"source_key": {"$type": "string"}},
+        name="unique_ai_analysis_source_record",
+    )
+
+    await db.ai_analyses.create_index(
+        [
+            ("organization_id", 1),
+            ("created_at", -1),
+        ],
+        name="ai_analyses_by_organization",
+    )
+
+    # ========================================================
+    # AI ANALYSIS REVIEW ROUNDS AND ASSIGNMENTS
+    # ========================================================
+
+    await db.ai_analysis_review_rounds.create_index(
+        [("analysis_id", 1), ("round_number", 1)],
+        unique=True,
+        name="unique_ai_analysis_round_number",
+    )
+    await db.ai_analysis_review_rounds.create_index(
+        [("analysis_id", 1), ("sender_id", 1), ("idempotency_key", 1)],
+        unique=True,
+        name="unique_ai_analysis_round_request",
+    )
+    await db.ai_analysis_review_rounds.create_index(
+        [("analysis_id", 1), ("creation_state", 1), ("round_number", -1)],
+        name="ai_analysis_rounds_by_analysis",
+    )
+    await db.ai_analysis_reviews.create_index(
+        [("round_id", 1), ("reviewer_id", 1)],
+        unique=True,
+        name="unique_ai_analysis_reviewer_per_round",
+    )
+    await db.ai_analysis_reviews.create_index(
+        [("sender_id", 1), ("created_at", -1), ("_id", -1)],
+        name="ai_analysis_reviews_by_sender",
+    )
+    await db.ai_analysis_reviews.create_index(
+        [("reviewer_id", 1), ("status", 1), ("created_at", -1), ("_id", -1)],
+        name="ai_analysis_reviews_by_reviewer",
+    )
+    await db.ai_analysis_reviews.create_index(
+        [("analysis_id", 1), ("round_id", 1)],
+        name="ai_analysis_reviews_by_analysis_round",
+    )
+
+
+    # ========================================================
     # LEARNING SESSIONS
     # ========================================================
 

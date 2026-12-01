@@ -6,6 +6,7 @@ import logging
 from bson import ObjectId
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile
 from gridfs.errors import NoFile
+from motor.motor_asyncio import AsyncIOMotorGridFSBucket
 
 from app.core.security import get_current_user_id
 from app.database.mongodb import get_database
@@ -13,6 +14,7 @@ from app.services.morphology_service import (
     MAX_IMAGE_BYTES, analyze_wbc_morphology, validate_image_file, validate_wbc_image,
 )
 from app.services.morphology_storage import delete_assets, read_asset, save_assets
+from app.services.ai_analysis_service import create_saved_analysis, get_saved_analysis_source
 
 router = APIRouter(prefix="/morphology", tags=["Morphology AI"])
 logger = logging.getLogger(__name__)
@@ -120,7 +122,7 @@ async def upload_morphology_image(
             return {"accepted": False, "message": validation["reason"],
                     "session": session_to_response(updated)}
         result = await analyze_wbc_morphology(image_bytes, image.filename)
-        assets = await save_assets(db, session["_id"], session["user_id"], result["assets"])
+        assets = await save_assets(db, session["_id"], session["user_id"], result["assets"], image.filename)
         analysis = result["analysis"]
         analysis["analyzed_at"] = now()
         image_data["content_type"] = assets["original"]["content_type"]
@@ -128,16 +130,21 @@ async def upload_morphology_image(
             "status": "completed", "image": image_data, "analysis": analysis,
             "assets": assets, "processing_mode": "mal_vit", "updated_at": now(),
         }})
+        # Completed source state is durable before snapshotting. Snapshot errors
+        # leave it intact and the owner's retry endpoint can finish the save.
+        await _save_morphology_snapshot(db, await get_owned_session(db, session_id, user_id))
     except (Exception, asyncio.CancelledError) as exc:
         detail = exc.detail if isinstance(exc, HTTPException) else "Analysis failed; please try again"
-        try:
-            await delete_assets(db, session["_id"], session["user_id"])
-            await db.morphology_sessions.update_one(owner, {"$set": {
-                "status": "failed", "error": detail, "analysis": None,
-                "assets": {}, "updated_at": now(),
-            }})
-        except Exception:
-            logger.exception("Could not clean up failed morphology session %s", session_id)
+        current = await db.morphology_sessions.find_one(owner)
+        if not current or current.get("status") != "completed":
+            try:
+                await delete_assets(db, session["_id"], session["user_id"])
+                await db.morphology_sessions.update_one(owner, {"$set": {
+                    "status": "failed", "error": detail, "analysis": None,
+                    "assets": {}, "updated_at": now(),
+                }})
+            except Exception:
+                logger.exception("Could not clean up failed morphology session %s", session_id)
         if isinstance(exc, (HTTPException, asyncio.CancelledError)):
             raise
         logger.exception("Morphology upload failed")
@@ -186,6 +193,61 @@ async def get_morphology_asset(
     })
 
 
+async def _save_morphology_snapshot(db, session):
+    source = session.get("assets", {}).get("original")
+    if source:
+        try:
+            file_doc = await db["morphology_assets.files"].find_one({"_id": source["file_id"]})
+        except (AttributeError, TypeError):
+            file_doc = None
+        metadata = (file_doc or {}).get("metadata", {})
+    else:
+        file_doc = None
+        metadata = {}
+    if source and file_doc:
+        source_input = {
+            "filename": metadata.get("filename") or session.get("image", {}).get("filename"),
+            "mime_type": metadata.get("content_type") or source.get("content_type"),
+            "size_bytes": metadata.get("size_bytes"),
+            "storage": {"type": "gridfs", "bucket": "morphology_assets", "file_id": source["file_id"]},
+            "availability": "available",
+        }
+    else:
+        source_input = {"availability": "unavailable", "storage": {}}
+    return await create_saved_analysis(
+        sender_id=session["user_id"], source_module="morphology",
+        source_record_id=session["_id"], source_input=source_input,
+        source_output={"analysis": session["analysis"]}, analysis_status="completed",
+        analyzed_at=session["analysis"].get("analyzed_at"), db=db,
+    )
+
+
+@router.post("/sessions/{session_id}/save-analysis")
+async def retry_morphology_snapshot(session_id: str, user_id: str = Depends(get_current_user_id)):
+    db = get_database()
+    session = await get_owned_session(db, session_id, user_id)
+    if session.get("status") != "completed" or not session.get("analysis"):
+        raise HTTPException(409, "Only completed analyses can be saved")
+    return {"analysis": await _save_morphology_snapshot(db, session)}
+
+
+@router.get("/saved-analyses/{analysis_id}/source")
+async def get_saved_morphology_source(analysis_id: str, user_id: str = Depends(get_current_user_id)):
+    db = get_database()
+    snapshot = await get_saved_analysis_source(analysis_id, sender_id=user_id, db=db, allow_assigned_reviewer=True)
+    source = snapshot["source_input"]["storage"]
+    if source["bucket"] != "morphology_assets":
+        raise HTTPException(404, "Source file not found")
+    try:
+        stream = await AsyncIOMotorGridFSBucket(db, bucket_name=source["bucket"]).open_download_stream(source["file_id"])
+        data = await stream.read()
+    except NoFile as exc:
+        raise HTTPException(404, "Source file not found") from exc
+    return Response(data, media_type=snapshot["source_input"].get("mime_type"), headers={
+        "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff",
+    })
+
+
 @router.delete("/sessions/{session_id}")
 async def delete_morphology_session(session_id: str, user_id: str = Depends(get_current_user_id)):
     db = get_database()
@@ -197,7 +259,7 @@ async def delete_morphology_session(session_id: str, user_id: str = Depends(get_
     )
     if not claimed.matched_count:
         raise HTTPException(409, "Wait for this analysis to finish before deleting it")
-    await delete_assets(db, session["_id"], session["user_id"])
     await db.morphology_messages.delete_many({"session_id": session["_id"]})
     await db.morphology_sessions.delete_one(owner)
+    await delete_assets(db, session["_id"], session["user_id"])
     return {"message": "Morphology analysis deleted"}

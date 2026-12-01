@@ -27,6 +27,13 @@ PERMISSION_CASE_ARCHIVE_MODERATE = "case_archive_moderate"
 
 
 # ------------------------------------------------------------
+# AI ANALYSIS REVIEW PERMISSIONS
+# ------------------------------------------------------------
+
+PERMISSION_AI_ANALYSIS_REVIEW = "ai_analysis_review"
+
+
+# ------------------------------------------------------------
 # CHALLENGE PERMISSIONS
 # ------------------------------------------------------------
 
