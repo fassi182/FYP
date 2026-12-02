@@ -46,8 +46,9 @@ class Cursor:
 
 
 class Collection:
-    def __init__(self, documents=None):
+    def __init__(self, documents=None, unique_fields=()):
         self.documents = deepcopy(documents or [])
+        self.unique_fields = unique_fields
 
     async def find_one(self, query):
         return deepcopy(next((row for row in self.documents if matches(row, query)), None))
@@ -56,13 +57,12 @@ class Collection:
         return Cursor([deepcopy(row) for row in self.documents if matches(row, query)])
 
     async def insert_one(self, document):
-        if "case_id" in document and "user_id" in document:
+        if self.unique_fields:
             if any(
-                row.get("case_id") == document["case_id"]
-                and row.get("user_id") == document["user_id"]
+                all(row.get(field) == document.get(field) for field in self.unique_fields)
                 for row in self.documents
             ):
-                raise DuplicateKeyError("duplicate vote")
+                raise DuplicateKeyError("duplicate indexed values")
         row = deepcopy(document)
         row.setdefault("_id", ObjectId())
         self.documents.append(row)
@@ -108,8 +108,10 @@ def case_harness(monkeypatch):
             {"_id": other_id, "name": "Other member"},
         ]),
         case_archive=Collection(),
-        case_votes=Collection(),
-        saved_cases=Collection(),
+        case_votes=Collection(unique_fields=("case_id", "user_id")),
+        saved_cases=Collection(unique_fields=("case_id", "user_id")),
+        case_comments=Collection(),
+        case_comment_likes=Collection(unique_fields=("comment_id", "user_id")),
         case_reviews=Collection(),
         case_review_messages=Collection(),
         case_attachments_files=Collection(),
@@ -192,8 +194,24 @@ def test_publish_edit_and_delete_are_authorized(case_harness):
     updated = h.client.put(f"/cases/{case_id}", json={"title": "Updated case"})
     assert updated.status_code == 200
     assert updated.json()["case"]["title"] == "Updated case"
+    case_object_id = ObjectId(case_id)
+    h.db.case_comments.documents.append({
+        "_id": ObjectId(),
+        "case_id": case_object_id,
+        "user_id": h.author_id,
+        "content": "A useful observation",
+        "parent_comment_id": None,
+    })
+    h.db.case_comment_likes.documents.append({
+        "_id": ObjectId(),
+        "case_id": case_object_id,
+        "comment_id": h.db.case_comments.documents[0]["_id"],
+        "user_id": h.other_id,
+    })
     assert h.client.delete(f"/cases/{case_id}").status_code == 200
     assert h.client.get(f"/cases/{case_id}").status_code == 404
+    assert h.db.case_comments.documents == []
+    assert h.db.case_comment_likes.documents == []
 
 
 def test_partial_edit_preserves_but_explicit_null_clears_legacy_diagnosis(case_harness):
@@ -221,6 +239,69 @@ def test_like_count_status_save_and_my_filter(case_harness):
     unliked = h.client.post(f"/cases/{case_id}/like").json()
     assert unliked["liked"] is False and unliked["likes_count"] == 0
     assert unliked["status"] == "published"
-    assert h.client.post(f"/cases/{case_id}/save").json()["saved"] is True
+    saved = h.client.post(f"/cases/{case_id}/save").json()
+    assert saved["saved"] is True and saved["saves_count"] == 1
+    assert h.client.get(f"/cases/{case_id}").json()["case"]["saves_count"] == 1
     assert len(h.client.get("/cases/saved").json()["cases"]) == 1
+    unsaved = h.client.post(f"/cases/{case_id}/save").json()
+    assert unsaved["saved"] is False and unsaved["saves_count"] == 0
+    assert len(h.client.get("/cases/saved").json()["cases"]) == 0
     assert len(h.client.get("/cases/my").json()["cases"]) == 1
+
+
+def test_case_comments_replies_likes_and_counts(case_harness):
+    h = case_harness
+    case_id = h.client.post("/cases", json=case_body()).json()["case"]["id"]
+
+    created = h.client.post(
+        f"/cases/{case_id}/comments",
+        json={"content": "  A useful observation  "},
+    )
+    assert created.status_code == 200
+    first = created.json()["comment"]
+    assert first["content"] == "A useful observation"
+    assert first["parent_comment_id"] is None
+    assert first["likes_count"] == 0
+    assert first["liked_by_me"] is False
+
+    h.active["id"] = str(h.other_id)
+    reply_response = h.client.post(
+        f"/cases/{case_id}/comments/{first['id']}/reply",
+        json={"content": "I agree with this finding."},
+    )
+    assert reply_response.status_code == 200
+    reply = reply_response.json()["comment"]
+    assert reply["parent_comment_id"] == first["id"]
+
+    liked = h.client.post(f"/cases/{case_id}/comments/{first['id']}/like")
+    assert liked.status_code == 200
+    assert liked.json() == {"liked": True, "likes_count": 1}
+    comments = h.client.get(f"/cases/{case_id}/comments").json()["comments"]
+    first_after_like = next(comment for comment in comments if comment["id"] == first["id"])
+    assert first_after_like["liked_by_me"] is True
+    assert first_after_like["likes_count"] == 1
+    assert h.client.get(f"/cases/{case_id}").json()["case"]["comments_count"] == 2
+
+    unliked = h.client.post(f"/cases/{case_id}/comments/{first['id']}/like")
+    assert unliked.status_code == 200
+    assert unliked.json() == {"liked": False, "likes_count": 0}
+    assert h.client.post(
+        f"/cases/{case_id}/comments",
+        json={"content": "   "},
+    ).status_code == 422
+
+
+def test_unpublished_case_comments_are_only_visible_to_the_author(case_harness):
+    h = case_harness
+    case_id = h.client.post("/cases", json=case_body()).json()["case"]["id"]
+    h.db.case_archive.documents[0]["status"] = "draft"
+
+    h.active["id"] = str(h.other_id)
+    assert h.client.get(f"/cases/{case_id}/comments").status_code == 404
+    assert h.client.post(
+        f"/cases/{case_id}/comments",
+        json={"content": "Private comment"},
+    ).status_code == 404
+
+    h.active["id"] = str(h.author_id)
+    assert h.client.get(f"/cases/{case_id}/comments").status_code == 200

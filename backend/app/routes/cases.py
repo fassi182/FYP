@@ -133,6 +133,18 @@ class CaseUpdateRequest(BaseModel):
         return value
 
 
+class CaseCommentRequest(BaseModel):
+    content: str = Field(..., min_length=1)
+
+    @field_validator("content")
+    @classmethod
+    def require_non_whitespace(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Comment cannot be blank")
+        return value
+
+
 # ============================================================
 # AUTHOR HELPER
 # ============================================================
@@ -166,6 +178,46 @@ async def get_author_info(author_id: ObjectId):
     return {
         "author_name": author_name,
         "author_department": author_department
+    }
+
+
+def ensure_case_comment_access(case, user_id: str):
+    if case.get("status") != "published" and str(case["author_id"]) != user_id:
+        raise HTTPException(
+            status_code=404,
+            detail="Case not found"
+        )
+
+
+async def case_comment_to_response(comment, current_user_id: str):
+    db = get_database()
+    author_info = await get_author_info(comment["user_id"])
+    likes_query = {"comment_id": comment["_id"]}
+    likes_count = await db.case_comment_likes.count_documents(likes_query)
+    liked_by_me = False
+
+    if ObjectId.is_valid(current_user_id):
+        liked_by_me = await db.case_comment_likes.find_one({
+            **likes_query,
+            "user_id": ObjectId(current_user_id)
+        }) is not None
+
+    return {
+        "id": str(comment["_id"]),
+        "case_id": str(comment["case_id"]),
+        "user_id": str(comment["user_id"]),
+        "author_name": author_info["author_name"],
+        "author_department": author_info["author_department"],
+        "content": comment["content"],
+        "parent_comment_id": (
+            str(comment["parent_comment_id"])
+            if comment.get("parent_comment_id")
+            else None
+        ),
+        "likes_count": likes_count,
+        "liked_by_me": liked_by_me,
+        "created_at": comment.get("created_at"),
+        "updated_at": comment.get("updated_at"),
     }
 
 
@@ -214,6 +266,12 @@ async def case_to_response(
         })
 
         saved_by_me = existing_save is not None
+    saves_count = await db.saved_cases.count_documents({
+        "case_id": case["_id"]
+    })
+    comments_count = await db.case_comments.count_documents({
+        "case_id": case["_id"]
+    })
 
     # --------------------------------------------------------
     # FINAL RESPONSE
@@ -259,6 +317,8 @@ async def case_to_response(
             "likes_count",
             0
         ),
+        "saves_count": saves_count,
+        "comments_count": comments_count,
 
         "share_count": case.get(
             "share_count",
@@ -1007,6 +1067,10 @@ async def delete_case(
         "case_id": case_object_id
     })
 
+    # Delete comments and their likes with the case.
+    await db.case_comments.delete_many({"case_id": case_object_id})
+    await db.case_comment_likes.delete_many({"case_id": case_object_id})
+
     # Private review content is case-scoped and is removed when its case is
     # deleted; it is never retained as an orphaned conversation.
     review_records = await db.case_reviews.find(
@@ -1218,7 +1282,10 @@ async def save_case(
 
         return {
             "message": "Case removed from saved cases",
-            "saved": False
+            "saved": False,
+            "saves_count": await db.saved_cases.count_documents({
+                "case_id": case_object_id
+            })
         }
 
     # ========================================================
@@ -1235,5 +1302,171 @@ async def save_case(
 
     return {
         "message": "Case saved successfully",
-        "saved": True
+        "saved": True,
+        "saves_count": await db.saved_cases.count_documents({
+            "case_id": case_object_id
+        })
+    }
+
+
+async def get_case_for_comments(db, case_id: str, user_id: str):
+    if not ObjectId.is_valid(case_id):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid case ID"
+        )
+
+    if not ObjectId.is_valid(user_id):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid user ID"
+        )
+
+    case = await db.case_archive.find_one({"_id": ObjectId(case_id)})
+    if not case:
+        raise HTTPException(
+            status_code=404,
+            detail="Case not found"
+        )
+
+    ensure_case_comment_access(case, user_id)
+    return case
+
+
+@router.get("/{case_id}/comments")
+async def get_case_comments(
+    case_id: str,
+    user_id: str = Depends(get_current_user_id)
+):
+    db = get_database()
+    case = await get_case_for_comments(db, case_id, user_id)
+    comments = await db.case_comments.find({
+        "case_id": case["_id"]
+    }).sort(
+        "created_at",
+        1
+    ).to_list(length=None)
+
+    return {
+        "comments": [
+            await case_comment_to_response(comment, user_id)
+            for comment in comments
+        ]
+    }
+
+
+@router.post("/{case_id}/comments")
+async def add_case_comment(
+    case_id: str,
+    data: CaseCommentRequest,
+    user_id: str = Depends(get_current_user_id)
+):
+    db = get_database()
+    case = await get_case_for_comments(db, case_id, user_id)
+    now = datetime.now(timezone.utc)
+    comment = {
+        "case_id": case["_id"],
+        "user_id": ObjectId(user_id),
+        "content": data.content,
+        "parent_comment_id": None,
+        "created_at": now,
+        "updated_at": now,
+    }
+    result = await db.case_comments.insert_one(comment)
+    created_comment = await db.case_comments.find_one({"_id": result.inserted_id})
+    return {
+        "comment": await case_comment_to_response(created_comment, user_id)
+    }
+
+
+@router.post("/{case_id}/comments/{comment_id}/reply")
+async def reply_to_case_comment(
+    case_id: str,
+    comment_id: str,
+    data: CaseCommentRequest,
+    user_id: str = Depends(get_current_user_id)
+):
+    db = get_database()
+    case = await get_case_for_comments(db, case_id, user_id)
+    if not ObjectId.is_valid(comment_id):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid comment ID"
+        )
+
+    parent = await db.case_comments.find_one({
+        "_id": ObjectId(comment_id),
+        "case_id": case["_id"],
+    })
+    if not parent:
+        raise HTTPException(
+            status_code=404,
+            detail="Comment not found"
+        )
+
+    now = datetime.now(timezone.utc)
+    reply = {
+        "case_id": case["_id"],
+        "user_id": ObjectId(user_id),
+        "content": data.content,
+        "parent_comment_id": parent["_id"],
+        "created_at": now,
+        "updated_at": now,
+    }
+    result = await db.case_comments.insert_one(reply)
+    created_reply = await db.case_comments.find_one({"_id": result.inserted_id})
+    return {
+        "comment": await case_comment_to_response(created_reply, user_id)
+    }
+
+
+@router.post("/{case_id}/comments/{comment_id}/like")
+async def toggle_case_comment_like(
+    case_id: str,
+    comment_id: str,
+    user_id: str = Depends(get_current_user_id)
+):
+    db = get_database()
+    case = await get_case_for_comments(db, case_id, user_id)
+    if not ObjectId.is_valid(comment_id):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid comment ID"
+        )
+
+    comment_object_id = ObjectId(comment_id)
+    comment = await db.case_comments.find_one({
+        "_id": comment_object_id,
+        "case_id": case["_id"],
+    })
+    if not comment:
+        raise HTTPException(
+            status_code=404,
+            detail="Comment not found"
+        )
+
+    like_query = {
+        "case_id": case["_id"],
+        "comment_id": comment_object_id,
+        "user_id": ObjectId(user_id),
+    }
+    existing_like = await db.case_comment_likes.find_one(like_query)
+    if existing_like:
+        await db.case_comment_likes.delete_one({"_id": existing_like["_id"]})
+        liked = False
+    else:
+        try:
+            await db.case_comment_likes.insert_one({
+                **like_query,
+                "created_at": datetime.now(timezone.utc),
+            })
+        except DuplicateKeyError:
+            pass
+        liked = True
+
+    return {
+        "liked": liked,
+        "likes_count": await db.case_comment_likes.count_documents({
+            "comment_id": comment_object_id
+        }),
     }

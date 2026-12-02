@@ -180,6 +180,24 @@ async def create_database_indexes():
         name="case_review_messages_chronological",
     )
 
+    await db.case_comments.create_index(
+        [("case_id", 1), ("created_at", 1)],
+        name="case_comments_chronological",
+    )
+    await db.case_comments.create_index(
+        "parent_comment_id",
+        name="case_comment_replies",
+    )
+    await db.case_comment_likes.create_index(
+        [("comment_id", 1), ("user_id", 1)],
+        unique=True,
+        name="unique_case_comment_like",
+    )
+    await db.case_comment_likes.create_index(
+        "case_id",
+        name="case_comment_likes_by_case",
+    )
+
     # Supports bounded startup recovery of abandoned or failed attachment deletes.
     await db["case_attachments.files"].create_index(
         [

@@ -85,6 +85,12 @@ class ReadCollection:
             None,
         )
 
+    async def count_documents(self, query):
+        return sum(
+            all(document.get(key) == value for key, value in query.items())
+            for document in self.documents
+        )
+
 
 def test_only_case_author_can_upload(monkeypatch):
     author_id = ObjectId()
@@ -125,6 +131,7 @@ def test_author_can_upload_multiple_supported_attachments(monkeypatch):
         users=ReadCollection([{"_id": author_id, "name": "Author"}]),
         case_votes=ReadCollection(),
         saved_cases=ReadCollection(),
+        case_comments=ReadCollection(),
     )
     monkeypatch.setattr(routes, "get_database", lambda: db)
     file_ids = [ObjectId(), ObjectId()]
